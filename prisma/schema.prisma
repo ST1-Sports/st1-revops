@@ -13,14 +13,20 @@ datasource db {
 
 model Product {
   id                Int       @id
+  sourceId          String?   @unique
+  source            String    @default("pim")
+  sku               String?
   name              String
   slug              String?
   permalink         String?
   price             String?
   regular_price     String?
   sale_price        String?
+  cost              String?
+  map_price         String?
   on_sale           Boolean   @default(false)
   stock_status      String    @default("instock")
+  stock_quantity    Int?
   short_description String?
   main_image_url    String?
   images            Json      @default("[]")
@@ -29,6 +35,7 @@ model Product {
   attributes        Json      @default("[]")
   brand             String?
   date_modified     DateTime?
+  pimUpdatedAt      DateTime?
   createdAt         DateTime  @default(now())
   updatedAt         DateTime  @updatedAt
   copies           Copy[]
@@ -207,7 +214,7 @@ model CampaignCoupon {
   id                String          @id @default(cuid())
   campaignSpecialId String
   code              String
-  wooCommerceId     Int?
+  externalCouponId  Int?
   createdAt         DateTime        @default(now())
   campaignSpecial   CampaignSpecial @relation(fields: [campaignSpecialId], references: [id], onDelete: Cascade)
 }
