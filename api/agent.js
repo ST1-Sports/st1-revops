@@ -15,6 +15,7 @@
  */
 
 import { getZohoToken } from './_lib/zoho-token.js';
+import { prisma } from './_lib/prisma.js';
 
 export const config = { maxDuration: 120 };
 
@@ -287,8 +288,63 @@ async function fetchZohoInventory() {
   }
 }
 
+// ── PIM-BACKED PRODUCT CATALOG CACHE ─────────────────────────────────────────
+function productSearchTerms(text = "") {
+  return [...new Set(
+    String(text)
+      .toLowerCase()
+      .replace(/[^a-z0-9\s-]/g, " ")
+      .split(/\s+/)
+      .filter(term => term.length >= 3)
+      .slice(0, 8)
+  )];
+}
+
+async function fetchProductCatalogContext(messages) {
+  try {
+    const latestUserText = [...messages].reverse().find(m => m.role === "user")?.content || "";
+    const terms = productSearchTerms(latestUserText);
+    const where = terms.length
+      ? {
+          OR: terms.flatMap(term => [
+            { name: { contains: term, mode: "insensitive" } },
+            { sku: { contains: term, mode: "insensitive" } },
+            { short_description: { contains: term, mode: "insensitive" } },
+            { brand: { contains: term, mode: "insensitive" } },
+          ]),
+        }
+      : {};
+
+    const items = await prisma.product.findMany({
+      where,
+      orderBy: [{ updatedAt: "desc" }, { name: "asc" }],
+      take: terms.length ? 12 : 8,
+      select: {
+        name: true,
+        sku: true,
+        price: true,
+        regular_price: true,
+        sale_price: true,
+        cost: true,
+        map_price: true,
+        stock_status: true,
+        stock_quantity: true,
+        short_description: true,
+        categories: true,
+        brand: true,
+        source: true,
+        pimUpdatedAt: true,
+      },
+    });
+
+    return { ok: true, items };
+  } catch {
+    return { ok: false, items: [] };
+  }
+}
+
 // ── SYSTEM PROMPT BUILDER ────────────────────────────────────────────────────
-function buildSystemPrompt(localCtx, zoho, inventory = []) {
+function buildSystemPrompt(localCtx, zoho, inventory = [], productCatalog = { ok: false, items: [] }) {
   const deals    = localCtx.deals    || [];
   const contacts = localCtx.contacts || [];
   const rfps     = localCtx.rfps     || [];
@@ -333,9 +389,24 @@ ${activeRfps.length === 0 ? "None" : activeRfps.map(r=>`· ${r.name} — ${r.sta
 === AR ===
 $${Math.round(ar).toLocaleString()} outstanding${invoices.filter(i=>i.status==="overdue").length>0?` — ${invoices.filter(i=>i.status==="overdue").length} overdue`:""}
 
-${inventory.length > 0 ? `=== PRODUCT CATALOG (${inventory.length} active items from Zoho Books) ===
+${productCatalog.items.length > 0 ? `=== PIM PRODUCT CATALOG MATCHES (${productCatalog.items.length} cached items) ===
+${productCatalog.items.map(i => {
+  const category = Array.isArray(i.categories) ? (i.categories[0]?.name || i.categories[0] || "") : "";
+  const money = value => {
+    const n = Number(value);
+    return Number.isFinite(n) ? `$${n.toFixed(2)}` : String(value);
+  };
+  const price = i.sale_price || i.price || i.regular_price || "";
+  const cost = i.cost ? ` · Cost ${money(i.cost)}` : "";
+  const map = i.map_price ? ` · MAP ${money(i.map_price)}` : "";
+  const stock = i.stock_quantity !== null && i.stock_quantity !== undefined ? ` · Stock ${i.stock_quantity}` : "";
+  const updated = i.pimUpdatedAt ? ` · PIM updated ${new Date(i.pimUpdatedAt).toISOString().slice(0,10)}` : "";
+  return `· ${i.name}${i.sku ? " ["+i.sku+"]" : ""}${category ? " ("+category+")" : ""}${price ? ` — Price ${money(price)}` : ""}${cost}${map}${stock}${i.stock_status ? " · "+i.stock_status : ""}${updated}`;
+}).join("\n")}
+(Use PIM catalog matches first for product facts, SKUs, availability, and pricing. If the match is weak or missing, say so.)
+` : ""}${inventory.length > 0 ? `=== ZOHO BOOKS INVENTORY (${inventory.length} active items) ===
 ${inventory.slice(0, 35).map(i => `· ${i.name}${i.sku ? " ["+i.sku+"]" : ""} — $${i.rate.toFixed(2)}${i.unit ? " / "+i.unit : ""}`).join("\n")}
-(Use these rates as the base cost when building quotes — apply margin on top)
+(Fallback only when the PIM catalog does not have the requested product.)
 ` : ""}${(() => {
   const own = priceLists.filter(pl => pl.type === "own");
   const comp = priceLists.filter(pl => pl.type === "competitor");
@@ -465,7 +536,8 @@ COMPETITOR INTEL — ALWAYS DO THIS:
 - If new info about an already-stored competitor is found, update it with the combined/latest intel.
 
 PRICING & RFP STRATEGY:
-- When asked "how much should we charge", "what's our cost", or "what's the price" — reference OUR PRICE LISTS first, then fall back to the Zoho Books product catalog.
+- When asked "how much should we charge", "what's our cost", or "what's the price" — reference PIM PRODUCT CATALOG MATCHES first, then OUR PRICE LISTS, then Zoho Books inventory.
+- Always identify the source of the price: "PIM", "our uploaded price list", "Zoho Books", or "estimated".
 - For RFP responses: always check COMPETITOR PRICING INTEL. If we have a competitor's price on the same or similar item, proactively note the comparison and suggest a strategy (match, undercut slightly, or justify higher with service/speed/quality).
 - When we have no price data, suggest 20–40% margin over cost as a general rule for athletic equipment, and recommend Matt reviews before submitting.
 - Always include confidence level when quoting prices: "Based on our price list" vs "Estimated — confirm with Matt before quoting".
@@ -554,10 +626,14 @@ async function _handler(req, res) {
     return res.status(400).json({ error: "messages array required" });
   }
 
-  // Fetch fresh Zoho context + inventory in parallel
-  const [zoho, inventory] = await Promise.all([fetchZohoContext(), fetchZohoInventory()]);
+  // Fetch fresh context in parallel. Product catalog is the PIM-backed local cache.
+  const [zoho, inventory, productCatalog] = await Promise.all([
+    fetchZohoContext(),
+    fetchZohoInventory(),
+    fetchProductCatalogContext(rawMessages),
+  ]);
 
-  const system = buildSystemPrompt(localContext, zoho, inventory);
+  const system = buildSystemPrompt(localContext, zoho, inventory, productCatalog);
 
   // Convert history to Anthropic format
   const messages = rawMessages.map(m => ({

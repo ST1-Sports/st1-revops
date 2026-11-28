@@ -142,17 +142,16 @@ export async function crmAPI(endpoint, method = 'GET', body = null, token) {
 }
 
 /**
- * WooCommerce REST call (direct from browser — st1sports.com)
+ * Product catalog calls go through RevOps server endpoints.
+ * PIM credentials stay server-side in Vercel env vars.
  */
-export async function wooAPI(endpoint, method = 'GET', body = null, ck, cs) {
-  const r = await fetch(`https://st1sports.com/wp-json/wc/v3${endpoint}`, {
+export async function pimProductsAPI(endpoint = '', method = 'GET', body = null) {
+  const r = await fetch(`/api/adengine/products${endpoint}`, {
     method,
-    headers: {
-      Authorization: `Basic ${btoa(`${ck}:${cs}`)}`,
-      'Content-Type': 'application/json',
-    },
+    headers: { 'Content-Type': 'application/json' },
     ...(body ? { body: JSON.stringify(body) } : {}),
   })
-  if (!r.ok) throw new Error(`WooCommerce ${r.status}`)
-  return r.json()
+  const data = await r.json().catch(() => ({}))
+  if (!r.ok) throw new Error(data.error || `Product catalog ${r.status}`)
+  return data
 }

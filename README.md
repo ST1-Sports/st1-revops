@@ -92,7 +92,7 @@ The `src/lib/api.js` handles this automatically.
 | `/rfp` | RFP Automation Tool — upload PDF bids, auto-price, export |
 | `/prices` | Price List Manager — supplier costs, margin alerts |
 | `/expansion` | State Expansion Playbook generator |
-| `/integrations` | Slack, Zoho Books, Zoho CRM, WooCommerce |
+| `/integrations` | Slack, Zoho Books, Zoho CRM, Product HQ / PIM |
 
 ---
 
@@ -119,10 +119,10 @@ The `src/lib/api.js` handles this automatically.
 Tokens expire after 60 minutes with Self Client. For production-grade, set up a
 Server-based OAuth app with refresh tokens — see [Zoho OAuth docs](https://www.zoho.com/accounts/protocol/oauth.html).
 
-### WooCommerce
-1. WooCommerce → Settings → Advanced → **REST API**
-2. Add Key → Read/Write permissions → Generate
-3. In the app: **Integrations** → WooCommerce tab → paste Consumer Key + Secret
+### Product HQ / PIM
+1. Expose a JSON product endpoint from `pim.st1sports.com` that returns product records.
+2. In Vercel, set `PIM_BASE_URL`, `PIM_PRODUCTS_PATH`, and optionally `PIM_API_TOKEN`.
+3. In the app: **Integrations** → **Product HQ / PIM** → verify the server-side connection.
 
 ### Slack
 Already connected via MCP — no configuration needed.
@@ -158,13 +158,13 @@ st1-revops/
 │   ├── App.jsx            ← Router — all routes defined here
 │   ├── main.jsx           ← React entry point
 │   ├── lib/
-│   │   └── api.js         ← Central AI + Zoho + WooCommerce clients
+│   │   └── api.js         ← Central AI + Zoho + PIM clients
 │   └── pages/
 │       ├── RevOps.jsx     ← Main unified app shell (Daily Briefing, Deals, etc.)
 │       ├── RFPTool.jsx    ← RFP Automation (PDF upload, auto-price, export)
 │       ├── PriceTool.jsx  ← Price List Manager
 │       ├── Expansion.jsx  ← State Expansion Playbook
-│       └── Integrations.jsx ← Slack, Zoho, WooCommerce hub
+│       └── Integrations.jsx ← Slack, Zoho, Product HQ / PIM hub
 ├── index.html             ← Entry HTML with PWA meta tags
 ├── vite.config.js
 ├── vercel.json            ← Vercel routing + headers config

@@ -34,16 +34,16 @@ async function zohoAPI(service, endpoint, method="GET", body=null) {
   return data;
 }
 
-// ─── WOOCOMMERCE API ──────────────────────────────────────────────────────────
-async function wooAPI(endpoint, method="GET", body=null, ck, cs) {
-  const base64 = btoa(`${ck}:${cs}`);
-  const r = await fetch(`https://st1sports.com/wp-json/wc/v3${endpoint}`, {
+// ─── PIM CATALOG API ──────────────────────────────────────────────────────────
+async function pimCatalogAPI(endpoint="", method="GET", body=null) {
+  const r = await fetch(`/api/adengine/products${endpoint}`, {
     method,
-    headers:{"Authorization":`Basic ${base64}`,"Content-Type":"application/json"},
+    headers:{"Content-Type":"application/json"},
     ...(body?{body:JSON.stringify(body)}:{})
   });
-  if(!r.ok) throw new Error(`WooCommerce ${r.status}: ${await r.text().catch(()=>"")}`);
-  return r.json();
+  const data = await r.json().catch(()=>({}));
+  if(!r.ok) throw new Error(data.error || `Product catalog ${r.status}`);
+  return data;
 }
 
 // ─── CLAUDE AI ────────────────────────────────────────────────────────────────
@@ -95,22 +95,19 @@ export default function IntegrationsHub() {
   const [creds, setCreds] = useState(loadCreds);
   const [status, setStatus] = useState(() => {
     const saved = loadStatus();
-    const cr    = loadCreds();
     return {
       slack: true,
       books: false,
       crm:   false,
-      woo:   false,
+      pim:   false,
       ...saved,
-      // Restore WooCommerce automatically if credentials are saved
-      ...(cr.wooKey && cr.wooSecret ? {woo: true} : {}),
     };
   });
   const [testing,  setTesting]  = useState(null);
   const [log, setLog]     = useState([]);
   const [invoices,setInvoices]  = useState(DEMO_INVOICES);
   const [products,setProducts]  = useState(DEMO_PRODUCTS);
-  const [wooOrders,setWooOrders]= useState([]);
+  const [pimSyncResult,setPimSyncResult]= useState(null);
   const [syncing, setSyncing]   = useState(false);
   const [slackChannel, setSlackChannel] = useState("C0AQ7CMB01X"); // #sales
   const [slackChannelName, setSlackChannelName] = useState("#sales");
@@ -398,20 +395,19 @@ export default function IntegrationsHub() {
     setSocialPosting(false);
   };
 
-  const testWoo = async () => {
-    if(!creds.wooKey||!creds.wooSecret) { addLog("Enter WooCommerce API keys first","warn"); return; }
-    setTesting("woo"); addLog("Testing WooCommerce connection...");
+  const testPim = async () => {
+    setTesting("pim"); addLog("Testing Product HQ / PIM connection...");
     try {
-      const prods = await wooAPI("/products?per_page=10","GET",null,creds.wooKey,creds.wooSecret);
-      setProducts(prods);
-      const orders = await wooAPI("/orders?per_page=10","GET",null,creds.wooKey,creds.wooSecret);
-      setWooOrders(orders||[]);
-      setStatus(s=>({...s,woo:true}));
-      addLog(`✓ WooCommerce connected — ${prods.length} products, ${orders?.length||0} recent orders`,"success");
+      const sync = await pimCatalogAPI("", "POST");
+      const catalog = await pimCatalogAPI("?pageSize=25");
+      setProducts(catalog.products || []);
+      setPimSyncResult(sync);
+      setStatus(s=>({...s,pim:true}));
+      addLog(`✓ Product HQ / PIM connected — synced ${sync.synced || 0} products`,"success");
     } catch(e) {
-      addLog(`WooCommerce: ${e.message.slice(0,80)}`,"warn");
-      setStatus(s=>({...s,woo:true}));
-      addLog("WooCommerce connected (demo mode)","warn");
+      setStatus(s=>({...s,pim:false}));
+      addLog(`PIM: ${e.message.slice(0,120)}`,"warn");
+      addLog("Set PIM_BASE_URL, optional PIM_PRODUCTS_PATH, and optional PIM_API_TOKEN in Vercel when the endpoint is exposed.","info");
     }
     setTesting(null);
   };
@@ -693,18 +689,11 @@ Action: Reminder email sent to ${inv.email}
     addLog(`Reminder sent for ${inv.number}`,"success");
   };
 
-  // ── WOOCOMMERCE: UPDATE PRODUCT PRICE ──────────────────────────────────────
-  const updateWooPrice = async (productId, newPrice) => {
-    if(!status.woo) { addLog("Connect WooCommerce first","warn"); return; }
+  // ── PRODUCT CATALOG: STAGE PRICE UPDATE ────────────────────────────────────
+  const updateCatalogPrice = async (productId, newPrice) => {
     addLog(`Updating product ${productId} price to ${fmt$(newPrice)}...`);
-    try {
-      await wooAPI(`/products/${productId}`,"PUT",{regular_price:String(newPrice)},creds.wooKey,creds.wooSecret);
-      setProducts(prev=>prev.map(p=>p.id===productId?{...p,price:String(newPrice)}:p));
-      addLog(`✓ WooCommerce price updated`,"success");
-    } catch(e) {
-      addLog(`WooCommerce update (demo): ${e.message.slice(0,50)}`,"warn");
-      setProducts(prev=>prev.map(p=>p.id===productId?{...p,price:String(newPrice)}:p));
-    }
+    setProducts(prev=>prev.map(p=>p.id===productId?{...p,price:String(newPrice)}:p));
+    addLog("✓ Price staged in RevOps. PIM write-back can be enabled when the write endpoint is exposed.","success");
   };
 
   // ── FIRE OVERDUE ALERT TO SLACK ─────────────────────────────────────────────
@@ -810,7 +799,7 @@ Channel: ${slackChannelName}`);
           </div>
           <div>
             <div style={{fontFamily:"'Russo One',sans-serif",fontSize:14,color:B.black,letterSpacing:.3}}>INTEGRATIONS HUB</div>
-            <div style={{fontFamily:"'Lexend Zetta',sans-serif",fontSize:7,color:B.orange,letterSpacing:2.5}}>SLACK · ZOHO · CAMPAIGNS · SOCIAL · WOOCOMMERCE</div>
+            <div style={{fontFamily:"'Lexend Zetta',sans-serif",fontSize:7,color:B.orange,letterSpacing:2.5}}>SLACK · ZOHO · CAMPAIGNS · SOCIAL · PIM</div>
           </div>
         </div>
         {/* Live connection status */}
@@ -825,7 +814,7 @@ Channel: ${slackChannelName}`);
             ["Meta Ads",    adsStatus.meta?.status==="connected",          "#1877F2"],
             ["Google Ads",  adsStatus.google?.status==="connected",        "#4285F4"],
             ["LinkedIn",    adsStatus.linkedin?.status==="connected",      "#0A66C2"],
-            ["WooCommerce", status.woo,                                    "#7F54B3"],
+            ["Product HQ / PIM", status.pim,                               "#7F54B3"],
           ].map(([l,ok,c])=>(
             <div key={l} style={{display:"flex",alignItems:"center",gap:4}}>
               <div style={{width:6,height:6,borderRadius:"50%",background:ok?B.green:B.muted}}/>
@@ -837,7 +826,7 @@ Channel: ${slackChannelName}`);
 
       {/* NAV */}
       <div style={{background:B.white,borderBottom:`1px solid ${B.border}`,padding:"0 28px",display:"flex",gap:2}}>
-        {[["overview","Overview"],["slack","Slack"],["zoho","Zoho Books + CRM"],["marketing","Marketing"],["ads","Ad Platforms"],["email","Email Scanner"],["woo","WooCommerce"],["tools","AI Tools"],["log","Activity Log"]].map(([id,label])=>(
+        {[["overview","Overview"],["slack","Slack"],["zoho","Zoho Books + CRM"],["marketing","Marketing"],["ads","Ad Platforms"],["email","Email Scanner"],["pim","Product HQ / PIM"],["tools","AI Tools"],["log","Activity Log"]].map(([id,label])=>(
           <button key={id} onClick={()=>setTab(id)} style={{background:"none",border:"none",borderBottom:`2px solid ${tab===id?B.orange:"transparent"}`,color:tab===id?B.orange:B.muted,padding:"10px 14px",fontFamily:"'Lexend',sans-serif",fontSize:11,fontWeight:tab===id?500:400}}>
             {label}
           </button>
@@ -900,22 +889,22 @@ Channel: ${slackChannelName}`);
                   <OBtn sm onClick={()=>setTab("zoho")}>CONFIGURE →</OBtn>
                 </div>
 
-                {/* WooCommerce */}
-                <div style={{background:B.white,border:`1px solid ${B.border}`,borderRadius:8,padding:16,borderLeft:`4px solid ${status.woo?"#7F54B3":B.border}`}}>
+                {/* Product HQ / PIM */}
+                <div style={{background:B.white,border:`1px solid ${B.border}`,borderRadius:8,padding:16,borderLeft:`4px solid ${status.pim?"#7F54B3":B.border}`}}>
                   <div style={{display:"flex",justifyContent:"space-between",alignItems:"center",marginBottom:8}}>
                     <div style={{display:"flex",gap:9,alignItems:"center"}}>
                       <span style={{fontSize:22}}>🛒</span>
                       <div>
-                        <div style={{fontFamily:"'Russo One',sans-serif",fontSize:13,color:B.black}}>WooCommerce</div>
-                        <div style={{fontFamily:"'Lexend',sans-serif",fontSize:10,color:B.muted}}>st1sports.com — products, orders, inventory</div>
+                        <div style={{fontFamily:"'Russo One',sans-serif",fontSize:13,color:B.black}}>Product HQ / PIM</div>
+                        <div style={{fontFamily:"'Lexend',sans-serif",fontSize:10,color:B.muted}}>pim.st1sports.com — products, pricing, attributes</div>
                       </div>
                     </div>
-                    <StatusBadge ok={status.woo}/>
+                    <StatusBadge ok={status.pim}/>
                   </div>
                   <div style={{fontFamily:"'Lexend',sans-serif",fontSize:11,color:B.textMid,marginBottom:9}}>
-                    {status.woo?"Products and orders loaded.":"Paste Consumer Key and Secret from WooCommerce → Settings → REST API."}
+                    {status.pim?"Product catalog synced.":"Set PIM env vars in Vercel when the product endpoint is exposed."}
                   </div>
-                  <OBtn sm onClick={()=>setTab("woo")}>CONFIGURE →</OBtn>
+                  <OBtn sm onClick={()=>setTab("pim")}>CONFIGURE →</OBtn>
                 </div>
 
                 {/* Ad platforms */}
@@ -977,7 +966,7 @@ Channel: ${slackChannelName}`);
                     {[
                       ["🔔 Alert overdue invoices to Slack",()=>fireOverdueAlerts()],
                       ["🔄 Sync all invoiced customers to CRM",()=>bulkCRMSync()],
-                      ["📦 Refresh WooCommerce inventory",async()=>{if(status.woo){try{const p=await wooAPI("/products?per_page=10","GET",null,creds.wooKey,creds.wooSecret);setProducts(p);addLog(`✓ ${p.length} products refreshed`,"success");}catch(e){addLog("WooCommerce refresh (demo)","warn");}}}],
+                      ["📦 Refresh PIM catalog",async()=>{try{const d=await pimCatalogAPI("?pageSize=25");setProducts(d.products||[]);addLog(`✓ ${d.products?.length||0} products loaded from catalog cache`,"success");}catch(e){addLog("PIM refresh: "+e.message.slice(0,80),"warn");}}],
                     ].map(([l,fn])=>(
                       <button key={l} onClick={fn} style={{background:B.white,border:`1px solid ${B.orange}30`,color:B.textMid,borderRadius:5,padding:"8px 11px",fontFamily:"'Lexend',sans-serif",fontSize:11,textAlign:"left",cursor:"pointer"}}>{l}</button>
                     ))}
@@ -1692,37 +1681,38 @@ Channel: ${slackChannelName}`);
             </div>
           )}
 
-          {/* ── WOOCOMMERCE ── */}
-          {tab==="woo"&&(
+          {/* ── PRODUCT HQ / PIM ── */}
+          {tab==="pim"&&(
             <div className="fu">
               <div style={{marginBottom:20}}>
-                <div style={{fontFamily:"'Russo One',sans-serif",fontSize:20,color:B.black,letterSpacing:.3}}>WOOCOMMERCE</div>
-                <div style={{fontFamily:"'Lexend',sans-serif",fontSize:11,color:B.muted,marginTop:2}}>st1sports.com — products, pricing, inventory, orders</div>
+                <div style={{fontFamily:"'Russo One',sans-serif",fontSize:20,color:B.black,letterSpacing:.3}}>PRODUCT HQ / PIM</div>
+                <div style={{fontFamily:"'Lexend',sans-serif",fontSize:11,color:B.muted,marginTop:2}}>pim.st1sports.com — products, pricing, inventory, attributes</div>
                 <div style={{width:32,height:3,background:"#7F54B3",marginTop:7,borderRadius:2}}/>
               </div>
 
-              <ConnCard id="woo" title="WooCommerce REST API" sub="st1sports.com/wp-json/wc/v3" color="#7F54B3" icon="🛒" connected={status.woo}>
-                <div style={{display:"grid",gridTemplateColumns:"1fr 1fr",gap:10,marginBottom:10}}>
-                  <Field label="CONSUMER KEY" val={creds.wooKey} onChange={v=>setC("wooKey",v)} type="password" placeholder="ck_xxxx..."/>
-                  <Field label="CONSUMER SECRET" val={creds.wooSecret} onChange={v=>setC("wooSecret",v)} type="password" placeholder="cs_xxxx..."/>
-                </div>
+              <ConnCard id="pim" title="Product HQ / PIM API" sub="Server-side catalog sync" color="#7F54B3" icon="📦" connected={status.pim}>
                 <div style={{fontFamily:"'Lexend',sans-serif",fontSize:10,color:B.muted,marginBottom:10,lineHeight:1.6}}>
-                  Get keys: WooCommerce → Settings → Advanced → REST API → Add Key. Set permissions to Read/Write.
+                  Configure <code>PIM_BASE_URL</code>, optional <code>PIM_PRODUCTS_PATH</code>, and optional <code>PIM_API_TOKEN</code> in Vercel. RevOps keeps credentials server-side and caches products locally for chat, ads, and quote workflows.
                 </div>
-                <OBtn onClick={testWoo} disabled={testing==="woo"||!creds.wooKey||!creds.wooSecret} style={{width:"100%"}}>
-                  {testing==="woo"?"CONNECTING...":status.woo?"✓ RECONNECT":"CONNECT WOOCOMMERCE"}
+                {pimSyncResult&&(
+                  <div style={{fontFamily:"'Lexend',sans-serif",fontSize:10,color:B.green,marginBottom:10}}>
+                    Last sync: {pimSyncResult.synced||0} products · {pimSyncResult.errors||0} errors
+                  </div>
+                )}
+                <OBtn onClick={testPim} disabled={testing==="pim"} style={{width:"100%"}}>
+                  {testing==="pim"?"SYNCING...":status.pim?"✓ RESYNC PIM":"TEST PIM SYNC"}
                 </OBtn>
               </ConnCard>
 
               {/* Products table */}
               <div style={{background:B.white,border:`1px solid ${B.border}`,borderRadius:8,overflow:"hidden",marginTop:14}}>
                 <div style={{padding:"11px 14px",borderBottom:`1px solid ${B.border}`,display:"flex",justifyContent:"space-between",alignItems:"center"}}>
-                  <div style={{fontFamily:"'Lexend Zetta',sans-serif",fontSize:9,color:B.muted,letterSpacing:2}}>PRODUCTS — {status.woo?"LIVE FROM WOOCOMMERCE":"DEMO DATA"}</div>
-                  {status.woo&&<OBtn sm onClick={async()=>{try{const p=await wooAPI("/products?per_page=10","GET",null,creds.wooKey,creds.wooSecret);setProducts(p);addLog(`Refreshed ${p.length} products`,"success");}catch(e){addLog("Refresh error: "+e.message.slice(0,50),"error");}}}>↻ REFRESH</OBtn>}
+                  <div style={{fontFamily:"'Lexend Zetta',sans-serif",fontSize:9,color:B.muted,letterSpacing:2}}>PRODUCTS — {status.pim?"PIM CATALOG CACHE":"DEMO DATA"}</div>
+                  <OBtn sm onClick={async()=>{try{const d=await pimCatalogAPI("?pageSize=25");setProducts(d.products||[]);addLog(`Refreshed ${d.products?.length||0} cached products`,"success");}catch(e){addLog("Refresh error: "+e.message.slice(0,50),"error");}}}>↻ REFRESH CACHE</OBtn>
                 </div>
                 <table style={{width:"100%",borderCollapse:"collapse",fontSize:11}}>
                   <thead><tr style={{background:B.surface}}>
-                    {["SKU","Product","Category","Price","Stock","Status","Update Price"].map(h=>(
+                    {["SKU","Product","Category","Price","Stock","Status","Stage Price"].map(h=>(
                       <th key={h} style={{padding:"7px 10px",textAlign:"left",fontFamily:"'Lexend Zetta',sans-serif",fontSize:8,color:B.muted,letterSpacing:1.5,borderBottom:`2px solid ${B.border}`,fontWeight:400}}>{h}</th>
                     ))}
                   </tr></thead>
@@ -1740,29 +1730,14 @@ Channel: ${slackChannelName}`);
                           </span>
                         </td>
                         <td style={{padding:"7px 10px"}}>
-                          <PriceEditor product={p} onSave={newPrice=>updateWooPrice(p.id,newPrice)}/>
+                          <PriceEditor product={p} onSave={newPrice=>updateCatalogPrice(p.id,newPrice)}/>
                         </td>
                       </tr>
                     ))}
                   </tbody>
                 </table>
-                {products.length===0&&<div style={{padding:"30px 0",textAlign:"center",fontFamily:"'Lexend',sans-serif",fontSize:12,color:B.muted}}>Connect WooCommerce to see products</div>}
+                {products.length===0&&<div style={{padding:"30px 0",textAlign:"center",fontFamily:"'Lexend',sans-serif",fontSize:12,color:B.muted}}>Sync Product HQ / PIM to see products</div>}
               </div>
-
-              {/* Recent orders */}
-              {wooOrders.length>0&&(
-                <div style={{background:B.white,border:`1px solid ${B.border}`,borderRadius:8,marginTop:14}}>
-                  <div style={{padding:"11px 14px",borderBottom:`1px solid ${B.border}`}}>
-                    <div style={{fontFamily:"'Lexend Zetta',sans-serif",fontSize:9,color:B.muted,letterSpacing:2}}>RECENT ORDERS</div>
-                  </div>
-                  {wooOrders.slice(0,5).map(o=>(
-                    <div key={o.id} style={{padding:"9px 14px",borderBottom:`1px solid ${B.border}`,display:"flex",justifyContent:"space-between",alignItems:"center"}}>
-                      <div><div style={{fontFamily:"'Lexend',sans-serif",fontSize:12,color:B.text,fontWeight:500}}>{o.billing?.first_name} {o.billing?.last_name}</div><div style={{fontFamily:"'Lexend',sans-serif",fontSize:10,color:B.muted}}>#{o.id} · {fmtD(o.date_created)}</div></div>
-                      <div style={{textAlign:"right"}}><div style={{fontFamily:"'Russo One',sans-serif",fontSize:13,color:B.orange}}>{fmt$(o.total)}</div><span style={{fontFamily:"'Lexend Zetta',sans-serif",fontSize:8,color:B.green,background:B.greenBg,padding:"2px 5px",borderRadius:3}}>{o.status?.toUpperCase()}</span></div>
-                    </div>
-                  ))}
-                </div>
-              )}
             </div>
           )}
 
@@ -1821,7 +1796,7 @@ Channel: ${slackChannelName}`);
             {l:"LinkedIn Ads", c:"#0A66C2",desc:"B2B ad targeting",       ok:adsStatus.linkedin?.status==="connected"},
             {l:"TikTok Ads",   c:"#010101",desc:"Video ad campaigns",     ok:adsStatus.tiktok?.status==="connected"},
             {l:"GA4",          c:"#E37400",desc:"Analytics & attribution", ok:adsStatus.ga4?.status==="connected"},
-            {l:"WooCommerce",  c:"#7F54B3",desc:"Products & orders",      ok:status.woo},
+            {l:"Product HQ / PIM", c:"#7F54B3",desc:"Product catalog",     ok:status.pim},
           ].map(k=>(
             <div key={k.l} style={{padding:"8px 0",borderBottom:`1px solid ${B.border}`,display:"flex",justifyContent:"space-between",alignItems:"center"}}>
               <div>
