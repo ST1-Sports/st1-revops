@@ -1,84 +1,40 @@
 /**
- * ST1 PIM (home-built catalog on api.st1sports.com).
+ * ST1 PIM (Product HQ) — the catalog Scout (get_st1_pricing / get_st1_product)
+ * and Edgar quote from.
  *
- * Scout (get_st1_pricing / get_st1_product) and Edgar quote from this catalog
- * first — products, dealer cost, sell/MAP/MSRP, inventory, and supplier. When
- * the PIM is unconfigured, errors, times out, or has no match, callers in
- * ai-tools/sources.js fall back to the legacy PriceItem / Supplier tables, so
- * quoting never gets worse than it was before the PIM integration.
+ * Reads go through the PIM's read-only MCP server (pimMcp.js): products,
+ * sizes/colors, B2B selling price, our landed cost from the preferred vendor,
+ * MSRP / MAP, stock and status notes (draft, in review, archived, below cost,
+ * stock unknown). When the PIM is unconfigured, errors, times out, or has no
+ * match, callers in ai-tools/sources.js fall back to the legacy PriceItem /
+ * Supplier tables, so quoting never gets worse than it was before.
  *
- * Auth is the same service account as team-store sync (st1AdminAuth.js).
+ * Prices (decided with the PIM team, TODO_revops-mcp.md §5a): the selling
+ * price is the PIM's B2B channel price only. With no B2B price, ourPrice is
+ * null — Team Store / Web / MSRP are reference only, never the selling price.
  *
- * ⚠️ UNVERIFIED ENDPOINTS — the admin app's product search contract is not
- * documented. The GET paths below are guesses tried in order; probing stops
- * at the first one that answers with a non-empty list of product-shaped rows.
- * Everything here is read-only: only GET requests are ever issued, every
- * request is bounded by PIM_TIMEOUT_MS, and the sign-in is shared briefly
- * across lookups instead of repeated per call.
+ * Rows are price-item-shaped (one per product) for rankPriceItems and the
+ * Scout price card, with the product's variants alongside.
  */
 
-import { createSession } from './st1AdminAuth.js';
-import {
-  minAcceptableScore,
-  rankPriceItems,
-  tokenizePriceQuery,
-} from './priceSearch.js';
+import { callPimTool, isPimMcpConfigured, PIM_MCP_TIMEOUT_MS } from './pimMcp.js';
+import { rankPriceItems } from './priceSearch.js';
 
 export const PIM_SOURCE = 'ST1 PIM';
-export const PIM_TIMEOUT_MS = 8000;
-// Upper bound for one whole lookup across all guessed endpoints.
+export const PIM_TIMEOUT_MS = PIM_MCP_TIMEOUT_MS;
+// Upper bound for one whole lookup (search + pricing).
 export const PIM_SEARCH_BUDGET_MS = 12_000;
-// One sign-in is shared by every PIM lookup on a warm instance for this long.
-// Kept short because admin tokens are short-lived; a 401 drops it early, and
-// createSession() itself re-signs-in once on a 403.
-const SESSION_TTL_MS = 60_000;
+// Products priced per search: each is one get_pricing call, run in parallel.
+const PRICED_PER_SEARCH = 8;
+const VARIANTS_PER_ROW = 20;
 
-let cachedSession = null; // { promise, expiresAt }
-
-export function resetPimSessionCache() {
-  cachedSession = null;
-}
-
-function getPimSession() {
-  const now = Date.now();
-  if (cachedSession && cachedSession.expiresAt > now) return cachedSession.promise;
-  const promise = createSession({ timeoutMs: PIM_TIMEOUT_MS });
-  const entry = { promise, expiresAt: now + SESSION_TTL_MS };
-  cachedSession = entry;
-  promise.catch(() => {
-    if (cachedSession === entry) cachedSession = null;
-  });
-  return promise;
-}
-
-function dropCachedSession(sess) {
-  const entry = cachedSession;
-  if (!entry) return;
-  entry.promise.then(cached => {
-    if (cached === sess && cachedSession === entry) cachedSession = null;
-  }, () => {});
-}
+/** Kept for callers and tests from the sign-in era; MCP keys need no session. */
+export function resetPimSessionCache() {}
 
 /**
- * Read-only, time-bounded GET — the only way this module talks to the PIM.
- * Each request gets at most PIM_TIMEOUT_MS, and never more than what is left
- * of the caller's overall deadline.
- */
-function pimGet(sess, path, deadline) {
-  const remaining = deadline ? deadline - Date.now() : PIM_TIMEOUT_MS;
-  if (remaining <= 0) {
-    const err = new Error('ST1 PIM lookup ran out of time');
-    err.code = 'pim_timeout';
-    throw err;
-  }
-  const ms = Math.min(PIM_TIMEOUT_MS, remaining);
-  return sess.request(path, { method: 'GET', signal: AbortSignal.timeout(ms) });
-}
-
-/**
- * PIM ids are interpolated into /admin/products/{id}, so only plain id
- * characters are allowed — no slashes, dots-dot, query/fragment, percent
- * escapes, whitespace or control characters.
+ * Product ids passed in by tools are PIM codes ("PIM-03326"), base SKUs or
+ * variant SKUs. Only plain id characters are accepted — no slashes, dots-dot,
+ * query/fragment, percent escapes, whitespace or control characters.
  */
 export function isSafePimId(value) {
   if (typeof value !== 'string' && typeof value !== 'number') return false;
@@ -89,122 +45,93 @@ export function isSafePimId(value) {
 }
 
 export function isPimConfigured() {
-  return Boolean(process.env.ST1_ADMIN_SERVICE_EMAIL && process.env.ST1_ADMIN_SERVICE_PASSWORD);
+  return isPimMcpConfigured();
 }
 
 export function numOrNull(value) {
   if (value == null || value === '') return null;
-  if (typeof value === 'object') {
-    if (value.amount != null) return numOrNull(value.amount);
-    if (value.qty != null) return numOrNull(value.qty);
-    if (value.quantity != null) return numOrNull(value.quantity);
-    if (value.onHand != null) return numOrNull(value.onHand);
-  }
   const n = Number(value);
   return Number.isFinite(n) ? n : null;
 }
 
-function pick(obj, keys) {
-  for (const key of keys) {
-    const v = obj?.[key];
-    if (v == null || v === '') continue;
-    return v;
-  }
-  return null;
+// PIM stock words → the catalog's stockStatus. "unknown" (the vendor sends no
+// stock) stays null: never report it as in stock.
+const STOCK_STATUS = {
+  in_stock: 'instock',
+  some_in_stock: 'instock',
+  backorder: 'onbackorder',
+  out_of_stock: 'outofstock',
+  discontinued: 'outofstock',
+};
+
+function stockStatusOf(lines, fallback) {
+  const words = lines.map(l => l.stock).filter(Boolean);
+  if (words.includes('in_stock')) return 'instock';
+  if (words.includes('backorder')) return 'onbackorder';
+  if (words.length && words.every(w => w === 'out_of_stock' || w === 'discontinued')) return 'outofstock';
+  return STOCK_STATUS[fallback] || null;
 }
 
-function listFrom(payload) {
-  if (Array.isArray(payload)) return payload;
-  if (!payload || typeof payload !== 'object') return null;
-  for (const key of ['products', 'data', 'items', 'results', 'rows', 'catalog']) {
-    if (Array.isArray(payload[key])) return payload[key];
-  }
-  return null;
+function uniq(list) {
+  return [...new Set(list.filter(Boolean))];
 }
 
-function nestedProduct(row) {
-  if (!row || typeof row !== 'object' || Array.isArray(row)) return null;
-  if (row.product && typeof row.product === 'object') return { ...row.product, ...row, product: undefined };
-  return row;
-}
-
-const NAME_KEYS = ['name', 'title', 'productName'];
-const SKU_KEYS = ['sku', 'SKU', 'itemCode', 'vendorSku'];
-// A record needs at least one of these to count as a product. A bare
-// { id, name } (supplier, user, team store, order…) is not enough.
-const PRODUCT_SIGNAL_KEYS = [
-  ...SKU_KEYS,
-  'baseCost', 'cost', 'dealerCost', 'purchaseCost', 'unitCost', 'lastCost',
-  'sellPrice', 'ourPrice', 'price', 'unitPrice', 'listPrice', 'sellingPrice',
-  'map', 'mapPrice', 'minimumAdvertisedPrice', 'msrp', 'retailPrice', 'suggestedRetail',
-  'quantityOnHand', 'qtyOnHand', 'inventory', 'stock', 'availableQty', 'variants',
-];
-
-export function isProductLike(raw) {
-  const row = nestedProduct(raw);
-  if (!row) return false;
-  const named = pick(row, NAME_KEYS) != null || pick(row, SKU_KEYS) != null;
-  if (!named) return false;
-  return PRODUCT_SIGNAL_KEYS.some(key => row[key] != null && row[key] !== '');
-}
-
-export function unwrapProductList(payload) {
-  const list = listFrom(payload);
-  if (list) return list;
-  if (payload?.product && typeof payload.product === 'object') return [payload.product];
-  if (isProductLike(payload)) return [payload];
-  return [];
-}
-
-export function mapPimProduct(raw) {
-  if (!isProductLike(raw)) return null;
-  const row = nestedProduct(raw);
-  const supplierObj = row.supplier && typeof row.supplier === 'object' ? row.supplier : null;
-  const name = String(pick(row, ['name', 'title', 'productName', 'description']) || '').trim();
-  const sku = pick(row, ['sku', 'SKU', 'itemCode', 'vendorSku', 'code']);
-  if (!name && !sku) return null;
-
-  const cost = numOrNull(pick(row, ['baseCost', 'cost', 'dealerCost', 'purchaseCost', 'unitCost', 'lastCost']));
-  const ourPrice = numOrNull(pick(row, ['sellPrice', 'ourPrice', 'price', 'unitPrice', 'listPrice', 'sellingPrice']));
-  const map = numOrNull(pick(row, ['map', 'mapPrice', 'minimumAdvertisedPrice']));
-  const msrp = numOrNull(pick(row, ['msrp', 'retailPrice', 'suggestedRetail']));
-  const inventory = numOrNull(pick(row, [
-    'quantityOnHand', 'qtyOnHand', 'inventory', 'stock', 'available', 'availableQty',
-    'onHand', 'quantity', 'qty',
-  ])) ?? numOrNull(row.inventory) ?? numOrNull(row.stock);
-  const inStockFlag = row.inStock ?? row.in_stock ?? row.isInStock;
-  let stockStatus = null;
-  if (typeof inStockFlag === 'boolean') stockStatus = inStockFlag ? 'instock' : 'outofstock';
-  else if (inventory != null) stockStatus = inventory > 0 ? 'instock' : 'outofstock';
-  else if (row.stockStatus || row.stock_status) stockStatus = String(row.stockStatus || row.stock_status);
-
-  const supplierName = supplierObj?.name
-    || pick(row, ['supplierName', 'vendorName', 'vendor'])
-    || 'ST1 PIM';
+/**
+ * One price-item row for a product from its search result and its get_pricing
+ * lines. Cost and price come from one variant: the cheapest one with a B2B
+ * price (else the first), so cost and price always match.
+ */
+export function mapPimProduct(product, lines = []) {
+  const head = product || lines[0]?.product;
+  if (!head || (!head.name && !head.sku)) return null;
+  const priced = lines.filter(l => l.price?.each != null);
+  const rep = [...priced].sort((a, b) => a.price.each - b.price.each)[0] || lines[0] || null;
+  const prices = priced.map(l => l.price.each);
+  const range = prices.length
+    ? { min: Math.min(...prices), max: Math.max(...prices) }
+    : head.b2bPrice || null;
 
   return {
-    id: String(row.id ?? sku ?? name),
+    id: head.code || head.sku,
     dataSource: 'pim',
-    sku: sku ? String(sku) : null,
-    name: name || String(sku),
-    brand: pick(row, ['brand', 'manufacturer', 'mfg']) || null,
-    category: pick(row, ['category', 'sport', 'productType']) || null,
-    unit: pick(row, ['unit', 'uom']) || 'each',
-    cost,
-    lastCost: cost,
-    map,
-    msrp,
-    ourPrice,
-    gmFloorPct: numOrNull(pick(row, ['gmFloorPct', 'gmFloor', 'marginFloor'])),
-    inventory,
-    stockStatus,
-    imageUrl: pick(row, ['imageUrl', 'image', 'thumbnail', 'mainImage']) || null,
-    description: pick(row, ['shortDescription', 'longDescription', 'notes']) || null,
+    pimCode: head.code || null,
+    sku: head.sku || null,
+    name: head.name || head.sku,
+    brand: head.brand || null,
+    category: head.category || null,
+    unit: 'each',
+    cost: numOrNull(rep?.cost?.landed),
+    lastCost: numOrNull(rep?.cost?.landed),
+    map: numOrNull(rep?.reference?.map),
+    msrp: numOrNull(rep?.reference?.msrp),
+    // B2B price only (null when PIM has none — never Team Store / MSRP)
+    ourPrice: numOrNull(rep?.price?.each ?? (lines.length ? null : range?.min)),
+    priceRange: range,
+    priceSource: rep?.price?.source || (range ? 'b2b' : 'none'),
+    teamStorePrice: numOrNull(rep?.reference?.teamStore),
+    gmFloorPct: null,
+    inventory: null,
+    stockStatus: stockStatusOf(lines, head.stock),
+    belowCost: lines.some(l => l.belowCost) || undefined,
+    approvalStatus: head.approvalStatus || null,
+    lifecycleStatus: head.lifecycleStatus || null,
+    notes: uniq([...(head.notes || []), ...lines.flatMap(l => l.notes || [])]),
+    url: head.url || null,
+    imageUrl: head.image || null,
+    description: null,
     supplier: {
-      id: supplierObj?.id != null ? String(supplierObj.id) : (row.supplierId != null ? String(row.supplierId) : null),
-      name: String(supplierName),
+      id: null,
+      name: rep?.cost?.vendor || 'ST1 PIM',
     },
-    updatedAt: pick(row, ['updatedAt', 'updated_at', 'modifiedAt']) || null,
+    otherVendorCosts: rep?.otherVendorCosts || [],
+    variants: lines.slice(0, VARIANTS_PER_ROW).map(l => ({
+      sku: l.sku,
+      options: l.options || {},
+      price: numOrNull(l.price?.each),
+      cost: numOrNull(l.cost?.landed),
+      stock: l.stock || null,
+    })),
+    updatedAt: null,
   };
 }
 
@@ -216,13 +143,15 @@ export function mapPimProduct(raw) {
  */
 export function mapPimToCatalogProduct(item) {
   if (!item) return null;
-  const price = item.ourPrice ?? item.msrp ?? item.map ?? null;
+  const price = item.ourPrice ?? null;
+  // Cost lives behind pricing:read: notes that talk about cost stay off the catalog card
+  const notes = (item.notes || []).filter(note => !/\bcost\b/i.test(note));
   return {
     id: item.id,
     name: item.name,
     sku: item.sku,
     slug: null,
-    permalink: null,
+    permalink: item.url || null,
     brand: item.brand,
     price,
     regularPrice: item.msrp ?? price,
@@ -237,6 +166,8 @@ export function mapPimToCatalogProduct(item) {
     attributes: [],
     modifiedAt: item.updatedAt,
     supplier: item.supplier?.name || null,
+    approvalStatus: item.approvalStatus || null,
+    notes,
     dataSource: 'pim',
     source: {
       system: PIM_SOURCE,
@@ -247,137 +178,117 @@ export function mapPimToCatalogProduct(item) {
 
 export function mapPimSupplier(raw) {
   if (!raw || typeof raw !== 'object') return null;
-  const name = String(raw.name || raw.title || '').trim();
+  const name = String(raw.name || '').trim();
   if (!name) return null;
   return {
-    id: String(raw.id ?? name),
+    id: String(raw.code ?? raw.id ?? name),
     name,
-    category: raw.category || raw.sport || null,
-    rep: raw.rep || raw.repName || null,
-    itemCount: numOrNull(raw.itemCount ?? raw.productCount ?? raw._count?.products) || 0,
-    notes: raw.notes ? String(raw.notes).slice(0, 240) : null,
+    category: null,
+    rep: null,
+    itemCount: numOrNull(raw.itemCount) || 0,
+    notes: raw.active === false ? 'Inactive in the PIM' : null,
   };
 }
 
-function looksRelevant(mapped, query, sku) {
-  if (!mapped.length) return false;
-  const q = String(query || sku || '').trim();
-  if (!q) return true;
-  const tokens = tokenizePriceQuery([q, sku].filter(Boolean).join(' '));
-  const ranked = rankPriceItems(mapped, q, { sku });
-  if (!ranked.length) return mapped.length <= 8;
-  const floor = minAcceptableScore(tokens);
-  if (ranked.some(r => r.score >= floor)) return true;
-  // Small payloads are likely already filtered by the API.
-  return mapped.length <= 8;
+function timeLeft(deadline) {
+  const remaining = deadline - Date.now();
+  if (remaining <= 0) {
+    const err = new Error('ST1 PIM lookup ran out of time');
+    err.code = 'pim_timeout';
+    throw err;
+  }
+  return Math.min(PIM_TIMEOUT_MS, remaining);
 }
 
-async function readJson(res) {
-  try {
-    return await res.json();
-  } catch {
-    return null;
+/** get_pricing lines grouped into one row per product, in first-seen order. */
+function rowsFromLines(lines) {
+  const byProduct = new Map();
+  for (const line of lines || []) {
+    const key = line.product?.code || line.product?.sku || line.sku;
+    if (!byProduct.has(key)) byProduct.set(key, []);
+    byProduct.get(key).push(line);
   }
-}
-
-function searchPaths({ q, sku, productId, limit }) {
-  const per = encodeURIComponent(String(limit));
-  const paths = [];
-  if (productId != null && productId !== '') {
-    if (isSafePimId(productId)) {
-      paths.push({ path: `/admin/products/${encodeURIComponent(String(productId).trim())}`, exactId: true });
-    } else {
-      console.warn('[pim] ignoring unsafe productId');
-    }
-  }
-  if (sku) {
-    const s = encodeURIComponent(sku);
-    paths.push({ path: `/admin/products?sku=${s}&perPage=${per}` });
-    paths.push({ path: `/admin/search?q=${s}` });
-  }
-  if (q) {
-    const enc = encodeURIComponent(q);
-    paths.push({ path: `/admin/products/search?q=${enc}&perPage=${per}` });
-    paths.push({ path: `/admin/search?q=${enc}` });
-    paths.push({ path: `/admin/products?q=${enc}&perPage=${per}` });
-    paths.push({ path: `/admin/products?search=${enc}&perPage=${per}` });
-    paths.push({ path: `/admin/products?query=${enc}&perPage=${per}` });
-  }
-  return paths;
+  return [...byProduct.values()].map(group => mapPimProduct(null, group)).filter(Boolean);
 }
 
 /**
- * One GET. Returns { valid, mapped } where valid means a 2xx answer that
- * unwrapped to at least one product-shaped row. 404s, other 4xx/5xx and
- * non-product payloads are "not valid, try the next guess". Timeouts,
- * network errors and auth failures throw so the caller stops probing and
- * falls back.
+ * Search rows best match first: the PIM returns every product that has all the
+ * words (approved first, then by name), so they're ranked by text score here;
+ * rows the ranker scores 0 keep the PIM's order after the scored ones.
  */
-async function fetchMapped(sess, path, { cached, deadline } = {}) {
-  const res = await pimGet(sess, path, deadline);
-  if (res.status === 401 || res.status === 403) {
-    if (cached) dropCachedSession(sess);
-    const err = new Error(`ST1 PIM ${path.split('?')[0]} rejected the service account (${res.status})`);
-    err.code = 'pim_auth';
-    throw err;
-  }
-  if (!res.ok) return { valid: false, mapped: [] };
-  const payload = await readJson(res);
-  const mapped = unwrapProductList(payload).map(mapPimProduct).filter(Boolean);
-  return { valid: mapped.length > 0, mapped };
-}
-
-function notConfiguredError() {
-  const err = new Error('ST1 PIM is not configured (ST1_ADMIN_SERVICE_EMAIL / ST1_ADMIN_SERVICE_PASSWORD).');
-  err.code = 'pim_not_configured';
-  return err;
+function rankSearchRows(products, q, sku) {
+  const ranked = rankPriceItems(products, q, { sku });
+  const position = new Map(ranked.map((row, i) => [row.item, i]));
+  return products
+    .map((p, i) => ({ p, key: position.has(p) ? position.get(p) : ranked.length + i }))
+    .sort((a, b) => a.key - b.key)
+    .map(row => row.p);
 }
 
 /**
  * Search the PIM and return price-item-shaped rows (cost / ourPrice / MAP /
- * inventory / supplier) ready for rankPriceItems. Throws when the PIM is
- * unconfigured or unreachable; returns [] when it answered but had nothing
- * relevant. GET only.
+ * stock / supplier / variants). A SKU or PIM code is looked up directly; text
+ * is searched, ranked, and the best PRICED_PER_SEARCH products are priced and
+ * returned. `priced: false` skips pricing (catalog cards don't show cost).
+ * Throws when the PIM is unconfigured or unreachable; returns [] when it
+ * answered but had nothing.
  */
-export async function searchPimProducts({ query, sku, productId, limit = 25, session } = {}) {
-  if (!isPimConfigured() && !session) throw notConfiguredError();
+export async function searchPimProducts({ query, sku, productId, limit = 25, priced = true } = {}) {
+  if (!isPimConfigured()) {
+    const err = new Error('ST1 PIM is not configured (PIM_MCP_URL / PIM_MCP_KEY).');
+    err.code = 'pim_not_configured';
+    throw err;
+  }
   const q = String(query || sku || '').trim();
-  if (q.length < 2 && !sku && !productId) return [];
-
-  const take = Math.max(10, Math.min(80, Number(limit) || 25));
-  const paths = searchPaths({ q, sku, productId, limit: take });
-  if (!paths.length) return [];
-  const sess = session || await getPimSession();
-  const cached = !session;
   const deadline = Date.now() + PIM_SEARCH_BUDGET_MS;
 
-  for (const { path, exactId } of paths) {
-    const { valid, mapped } = await fetchMapped(sess, path, { cached, deadline });
-    if (!valid) continue;
-    // First endpoint with a real product list ends the probing. If it is an
-    // unfiltered catalog page that ignored our query, report no match rather
-    // than walking every other guessed endpoint.
-    if (exactId) return mapped;
-    return looksRelevant(mapped, q, sku) ? mapped : [];
+  let ref = null;
+  if (productId != null && productId !== '') {
+    if (isSafePimId(productId)) ref = String(productId).trim();
+    else console.warn('[pim] ignoring unsafe productId');
   }
-  return [];
+  const direct = ref || (sku && isSafePimId(sku) ? String(sku).trim() : null);
+  if (direct) {
+    const pricing = await callPimTool('get_pricing', { skus: [direct] }, { timeoutMs: timeLeft(deadline) });
+    const rows = rowsFromLines(pricing?.lines);
+    if (rows.length || ref) return rows;
+  }
+  if (q.length < 2) return [];
+
+  const take = Math.max(5, Math.min(20, Number(limit) || 20));
+  const found = await callPimTool('search_products', { query: q, limit: take }, { timeoutMs: timeLeft(deadline) });
+  const products = found?.products || [];
+  if (!products.length) return [];
+
+  const ranked = rankSearchRows(products, q, sku);
+  if (!priced) return ranked.map(p => mapPimProduct(p, [])).filter(Boolean);
+
+  // Only priced rows are returned, so no row claims "no dealer cost" just for not being priced
+  const toPrice = ranked.slice(0, PRICED_PER_SEARCH);
+  const pricing = await Promise.all(toPrice.map(async p => {
+    try {
+      return await callPimTool('get_pricing', { skus: [p.sku] }, { timeoutMs: timeLeft(deadline) });
+    } catch {
+      return null;
+    }
+  }));
+  return toPrice
+    .map((p, i) => mapPimProduct(p, pricing[i]?.lines || []))
+    .filter(Boolean);
 }
 
-export async function listPimSuppliers({ query = '', limit = 40, session } = {}) {
-  if (!isPimConfigured() && !session) throw notConfiguredError();
-  const sess = session || await getPimSession();
-  const deadline = Date.now() + PIM_SEARCH_BUDGET_MS;
-  const paths = ['/admin/supplier?perPage=100', '/admin/suppliers?perPage=100', '/admin/supplier'];
-  for (const path of paths) {
-    // Timeouts / network errors propagate: stop probing and let the caller fall back.
-    const res = await pimGet(sess, path, deadline);
-    if (res.status === 401 && !session) dropCachedSession(sess);
-    if (!res.ok) continue;
-    const rows = unwrapProductList(await readJson(res)).map(mapPimSupplier).filter(Boolean);
-    if (!rows.length) continue;
-    const q = String(query || '').trim().toLowerCase();
-    const filtered = q ? rows.filter(s => s.name.toLowerCase().includes(q) || String(s.category || '').toLowerCase().includes(q)) : rows;
-    return filtered.slice(0, Math.max(1, Math.min(100, Number(limit) || 40)));
+/** PIM vendors; inactive ones are left out unless includeInactive. */
+export async function listPimSuppliers({ query = '', limit = 40, includeInactive = false } = {}) {
+  if (!isPimConfigured()) {
+    const err = new Error('ST1 PIM is not configured (PIM_MCP_URL / PIM_MCP_KEY).');
+    err.code = 'pim_not_configured';
+    throw err;
   }
-  return [];
+  const q = String(query || '').trim();
+  const data = await callPimTool('list_vendors', q ? { query: q } : {});
+  const rows = (data?.vendors || [])
+    .filter(v => includeInactive || v.active !== false)
+    .map(mapPimSupplier)
+    .filter(Boolean);
+  return rows.slice(0, Math.max(1, Math.min(100, Number(limit) || 40)));
 }

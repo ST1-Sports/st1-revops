@@ -2,6 +2,8 @@ import { vendorRatesFor } from './priceSearch.js';
 
 function vendorRatesFromPricing(p) {
   if (Array.isArray(p.vendorRates) && p.vendorRates.length) return p.vendorRates;
+  // A PIM product's vendor costs are its own; other matches are different products
+  if (p.dataSource === 'pim') return [];
   const winner = {
     name: p.name,
     sku: p.sku,
@@ -18,7 +20,11 @@ export function st1PriceActionFromPricing(output) {
   if (!p || output?.status === 'not_found') return null;
   if (!p.name && !p.sku && p.cost?.amount == null && p.customerPrice?.amount == null) return null;
   const cost = p.cost?.amount ?? null;
-  const list = p.customerPrice?.amount ?? p.salePrice ?? p.regularPrice ?? null;
+  // PIM: the B2B price is the only selling price; no B2B price means no list price
+  // (MSRP is reference only and must not reach the card or a quote lock).
+  const list = p.dataSource === 'pim'
+    ? (p.customerPrice?.amount ?? null)
+    : (p.customerPrice?.amount ?? p.salePrice ?? p.regularPrice ?? null);
   return {
     type: 'st1_price',
     item: {
