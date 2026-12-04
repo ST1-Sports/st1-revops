@@ -36,19 +36,24 @@ function pimError(code, message) {
 }
 
 /** The JSON-RPC message of a response: JSON, or the last `data:` line of an SSE stream. */
-async function readRpcMessage(res) {
-  const type = res.headers?.get?.('content-type') || '';
-  if (type.includes('text/event-stream')) {
-    const text = await res.text();
-    const data = text
-      .split(/\r?\n/)
-      .filter(line => line.startsWith('data:'))
-      .map(line => line.slice(5).trim())
-      .filter(Boolean)
-      .pop();
-    return data ? JSON.parse(data) : null;
+async function readRpcMessage(res, name) {
+  try {
+    const type = res.headers?.get?.('content-type') || '';
+    if (type.includes('text/event-stream')) {
+      const text = await res.text();
+      const data = text
+        .split(/\r?\n/)
+        .filter(line => line.startsWith('data:'))
+        .map(line => line.slice(5).trim())
+        .filter(Boolean)
+        .pop();
+      return data ? JSON.parse(data) : null;
+    }
+    return await res.json();
+  } catch {
+    // e.g. a proxy's HTML error page instead of JSON-RPC
+    throw pimError('pim_rpc', `ST1 PIM ${name} returned something that isn't JSON-RPC`);
   }
-  return res.json();
 }
 
 /**
@@ -64,6 +69,7 @@ export async function callPimTool(name, args = {}, { timeoutMs = PIM_MCP_TIMEOUT
   if (Date.now() < downUntil) {
     throw pimError('pim_unavailable', 'ST1 PIM was unreachable a moment ago; using the fallback.');
   }
+  const id = ++requestId;
   let res;
   try {
     res = await fetch(process.env.PIM_MCP_URL, {
@@ -75,14 +81,17 @@ export async function callPimTool(name, args = {}, { timeoutMs = PIM_MCP_TIMEOUT
     },
     body: JSON.stringify({
       jsonrpc: '2.0',
-      id: ++requestId,
+      id,
       method: 'tools/call',
       params: { name, arguments: args },
     }),
     signal: AbortSignal.timeout(timeoutMs),
     });
   } catch (err) {
-    downUntil = Date.now() + PIM_MCP_COOLDOWN_MS;
+    // A timeout we shortened ourselves (a caller's time budget running out) says
+    // nothing about the PIM's health; a network error or a full-length timeout does.
+    const budgetCut = err?.name === 'TimeoutError' && timeoutMs < PIM_MCP_TIMEOUT_MS;
+    if (!budgetCut) downUntil = Date.now() + PIM_MCP_COOLDOWN_MS;
     throw err;
   }
   if (res.status >= 500) downUntil = Date.now() + PIM_MCP_COOLDOWN_MS;
@@ -92,7 +101,10 @@ export async function callPimTool(name, args = {}, { timeoutMs = PIM_MCP_TIMEOUT
   if (res.status === 429) throw pimError('pim_rate_limited', 'ST1 PIM rate limit reached');
   if (!res.ok) throw pimError('pim_http', `ST1 PIM ${name} failed (HTTP ${res.status})`);
 
-  const message = await readRpcMessage(res);
+  const message = await readRpcMessage(res, name);
+  if (message && message.id != null && message.id !== id) {
+    throw pimError('pim_rpc', `ST1 PIM ${name} answered a different request`);
+  }
   if (!message || message.error) {
     throw pimError('pim_rpc', `ST1 PIM ${name}: ${message?.error?.message || 'empty response'}`);
   }

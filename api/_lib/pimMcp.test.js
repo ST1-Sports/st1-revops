@@ -6,8 +6,10 @@ import { configurePimMcp } from './pimMcp.mock.js';
 const realFetch = globalThis.fetch;
 let respond = null;
 let calls = 0;
+let lastId = null;
 globalThis.fetch = async (url, opts) => {
   calls += 1;
+  lastId = JSON.parse(opts.body).id;
   return respond(url, opts);
 };
 after(() => { globalThis.fetch = realFetch; configurePimMcp(false); });
@@ -16,8 +18,8 @@ const rpc = (result, { type = 'application/json' } = {}) => ({
   ok: true,
   status: 200,
   headers: { get: () => type },
-  json: async () => ({ jsonrpc: '2.0', id: 1, result }),
-  text: async () => `event: message\ndata: ${JSON.stringify({ jsonrpc: '2.0', id: 1, result })}\n\n`,
+  json: async () => ({ jsonrpc: '2.0', id: lastId, result }),
+  text: async () => `event: message\ndata: ${JSON.stringify({ jsonrpc: '2.0', id: lastId, result })}\n\n`,
 });
 const status = code => ({ ok: code < 400, status: code, headers: { get: () => 'application/json' }, json: async () => ({}) });
 const textResult = data => ({ content: [{ type: 'text', text: JSON.stringify(data) }] });
@@ -53,7 +55,7 @@ describe('callPimTool', () => {
   });
 
   it('reports JSON-RPC errors and tool errors, including plain-text ones', async () => {
-    respond = () => ({ ...rpc(null), json: async () => ({ jsonrpc: '2.0', id: 1, error: { message: 'bad' } }) });
+    respond = () => ({ ...rpc(null), json: async () => ({ jsonrpc: '2.0', id: lastId, error: { message: 'bad' } }) });
     await assert.rejects(callPimTool('get_pricing', {}), { code: 'pim_rpc' });
     respond = () => rpc({ content: [{ type: 'text', text: JSON.stringify({ message: 'db down' }) }], isError: true });
     await assert.rejects(callPimTool('get_pricing', {}), { code: 'pim_tool_error', message: /db down/ });
@@ -71,6 +73,23 @@ describe('callPimTool', () => {
     respond = () => status(502);
     await assert.rejects(callPimTool('search_products', {}), { code: 'pim_http' });
     await assert.rejects(callPimTool('search_products', {}), { code: 'pim_unavailable' });
+  });
+
+  it('rejects an answer to a different request, or a non-JSON page', async () => {
+    respond = () => ({ ...rpc(textResult({})), json: async () => ({ jsonrpc: '2.0', id: -5, result: textResult({}) }) });
+    await assert.rejects(callPimTool('get_pricing', {}), { code: 'pim_rpc', message: /different request/ });
+    respond = () => ({ ...rpc(null), json: async () => { throw new SyntaxError('Unexpected token <'); } });
+    await assert.rejects(callPimTool('get_pricing', {}), { code: 'pim_rpc' });
+  });
+
+  it("doesn't open the circuit for a timeout shortened by the caller's budget", async () => {
+    respond = () => { const e = new Error('timed out'); e.name = 'TimeoutError'; throw e; };
+    await assert.rejects(callPimTool('get_pricing', {}, { timeoutMs: 3000 }), { name: 'TimeoutError' });
+    respond = () => rpc(textResult({ ok: 1 }));
+    assert.deepEqual(await callPimTool('get_pricing', {}), { ok: 1 });
+    respond = () => { const e = new Error('timed out'); e.name = 'TimeoutError'; throw e; };
+    await assert.rejects(callPimTool('get_pricing', {}), { name: 'TimeoutError' });
+    await assert.rejects(callPimTool('get_pricing', {}), { code: 'pim_unavailable' });
   });
 
   it('is not configured without URL and key', async () => {

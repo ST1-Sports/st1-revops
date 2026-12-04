@@ -93,7 +93,7 @@ function numOrNull(v) {
 function pimVendorRates(item) {
   const rows = [];
   if (item.cost != null) {
-    rows.push({ name: item.name, sku: item.sku, brand: item.brand, supplier: item.supplier?.name || PIM_SOURCE, cost: item.cost, ourPrice: item.ourPrice ?? null, map: item.map ?? null, preferred: true });
+    rows.push({ name: item.name, sku: item.sku, brand: item.brand, supplier: item.supplier?.name || PIM_SOURCE, cost: item.cost, ourPrice: item.ourPrice ?? null, map: item.map ?? null, preferred: item.costPreferred !== false });
   }
   for (const other of item.otherVendorCosts || []) {
     if (other.discontinued) continue;
@@ -183,6 +183,7 @@ async function getSt1Pricing(input) {
           pimCode: primaryList.pimCode || null,
           approvalStatus: primaryList.approvalStatus || null,
           priceRange: primaryList.priceRange || null,
+          priceVaries: !!primaryList.priceVaries,
           teamStorePrice: primaryList.teamStorePrice ?? null,
           belowCost: !!primaryList.belowCost,
           notes: primaryList.notes || [],
@@ -220,6 +221,12 @@ async function getSt1Pricing(input) {
             : `Our price / MAP / MSRP were not set on this ${rowWord}.`)
           : null,
         bestNote,
+        fromPim && primaryList.pimIgnoredWords?.length
+          ? `No PIM product matched "${primaryList.pimIgnoredWords.join(' ')}"; these are the closest matches.`
+          : null,
+        fromPim && primaryList.priceVaries
+          ? `The B2B price differs by size/color ($${primaryList.priceRange.min.toFixed(2)}–$${primaryList.priceRange.max.toFixed(2)}): price each one from its variant.`
+          : null,
         ...(fromPim ? primaryList.notes || [] : []),
       ].filter(Boolean),
     });

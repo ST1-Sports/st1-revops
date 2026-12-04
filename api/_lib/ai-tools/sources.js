@@ -280,6 +280,15 @@ export async function findPriceItems({ query, sku, productId, limit = 10 } = {})
     // and quantities handled there), so its order is kept and every row counts
     // as a good match. An id / SKU lookup returns only that product.
     if (rows.length) {
+      // A weak PIM match (it dropped a word like a model number, or no row shares a
+      // word with the query) doesn't hide a strong price-list hit: never worse than before.
+      const top = rows[0];
+      if (top.pimIgnoredWords?.length || top.matchScore === 0) {
+        const floor = minAcceptableScore(tokenizePriceQuery([q, sku].filter(Boolean).join(' ')));
+        const listItems = await findPriceListItems({ query: q, sku, limit }).catch(() => []);
+        const strong = listItems.filter(it => (it.searchScore || 0) >= floor);
+        if (strong.length) return strong;
+      }
       return rows.slice(0, safeLimit(limit, 10, 25)).map((item, i) => {
         item.searchScore = PIM_MATCH_SCORE - i;
         return item;

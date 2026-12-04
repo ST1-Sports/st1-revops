@@ -36,6 +36,9 @@ export function st1PriceActionFromPricing(output) {
       list,
       map: p.mapPrice ?? null,
       marginPct: p.marginPct ?? null,
+      // Sizes / colors at different prices: `list` is the lowest ("from")
+      priceVaries: !!p.priceVaries,
+      listMax: p.priceVaries ? (p.priceRange?.max ?? null) : null,
       source: p.customerPrice?.source || p.cost?.source || 'ST1 PIM',
     },
     matches: Array.isArray(p.matches) ? p.matches : [],

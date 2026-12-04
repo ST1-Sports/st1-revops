@@ -451,3 +451,83 @@ describe('Edgar sees PIM status and notes', () => {
     assert.equal(rows[0].supplier.name, 'Spalding');
   });
 });
+
+describe('second review fixes', () => {
+  it('a price-card lock with no sell price does not hold a MAP price', () => {
+    const rows = [{ name: 'Wilson TF-6000', sku: 'PIM-TF6000', dataSource: 'pim', cost: 40, ourPrice: null, map: 79.99, notes: [] }];
+    const lookup = edgar.buildItemLookup([], rows);
+    const lock = [{ name: 'Wilson TF-6000', sku: 'PIM-TF6000', cost: 40, quotedPrice: null, ourPrice: null }];
+    const out = edgar.enforceGuardrails(
+      { lineItems: [{ name: 'Wilson TF-6000', sku: 'PIM-TF6000', qty: 12, cost: 40, quotedPrice: 79.99 }] },
+      lookup,
+      { skipLocked: lock },
+    );
+    assert.equal(out.lineItems[0].quotedPrice, 0);
+    assert.equal(out.warnings.some(w => /no B2B price in the ST1 PIM/.test(w)), true);
+  });
+
+  it('finds the PIM row by SKU when the model changes the name, and drops archived lines', () => {
+    const rows = [
+      { name: 'Spalding TF-1000', sku: 'AC-1', dataSource: 'pim', cost: 40, ourPrice: null, notes: [] },
+      { name: 'Old Hurdle', sku: 'H-9', dataSource: 'pim', cost: 30, ourPrice: 60, archived: '2026-11-30', notes: [] },
+    ];
+    const lookup = edgar.buildItemLookup([], rows);
+    const out = edgar.enforceGuardrails({ lineItems: [
+      { name: 'Spalding TF-1000 Basketball', sku: 'AC-1', qty: 1, cost: 40, quotedPrice: 59 },
+      { name: 'Old Hurdle 30in', sku: 'H-9', qty: 2, cost: 30, quotedPrice: 60 },
+    ] }, lookup);
+    assert.equal(out.lineItems[0].quotedPrice, 0);
+    assert.equal(out.lineItems[1].notFound, true);
+    assert.equal(out.lineItems[1].quotedPrice, 0);
+    assert.equal(out.totalRevenue, 0);
+  });
+
+  it('keeps a PIM B2B price under MAP and warns instead of raising it', () => {
+    const rows = [{ name: 'Ball', dataSource: 'pim', cost: 30, ourPrice: 35, map: 39.99, notes: [] }];
+    const lookup = edgar.buildItemLookup([], rows);
+    const out = edgar.enforceGuardrails({ lineItems: [{ name: 'Ball', qty: 1, cost: 30, quotedPrice: 35 }] }, lookup);
+    assert.equal(out.lineItems[0].quotedPrice, 35);
+    assert.equal(out.warnings.some(w => /below MAP \$39\.99/.test(w)), true);
+  });
+
+  it('still raises a price-list row to MAP, as before', () => {
+    const rows = [{ name: 'List Ball', dataSource: 'price_list', cost: 30, ourPrice: 35, map: 39.99 }];
+    const lookup = edgar.buildItemLookup([], rows);
+    const out = edgar.enforceGuardrails({ lineItems: [{ name: 'List Ball', qty: 1, cost: 30, quotedPrice: 35 }] }, lookup);
+    assert.equal(out.lineItems[0].quotedPrice, 39.99);
+  });
+
+  it('shows Edgar the price by size when it differs', () => {
+    const line = edgar.formatItem({
+      name: 'Jersey', dataSource: 'pim', cost: 10, ourPrice: 20, priceVaries: true, priceRange: { min: 20, max: 24 },
+      variants: [{ sku: 'J-S', options: { Size: 'S' }, price: 20 }, { sku: 'J-2XL', options: { Size: '2XL' }, price: 24 }],
+      notes: [],
+    }, 'Vendor');
+    assert.match(line, /B2B \$20\.00–\$24\.00 by size/);
+    assert.match(line, /sizes: S \$20\.00, 2XL \$24\.00/);
+  });
+
+  it('checks the price lists when the PIM dropped a word of the query', async () => {
+    const bat = pimProduct({ code: 'PIM-00200', sku: 'R-1', name: 'Wilson Generic Ball', b2b: 50, cost: 30 });
+    const catalog = pimCatalog([bat]);
+    installPim((tool, args) => (tool === 'search_products'
+      ? { ...catalog(tool, { query: 'wilson ball' }), ignoredWords: ['tf-5000'] }
+      : catalog(tool, args)));
+    const rows = await sources.findPriceItems({ query: 'Wilson TF-5000 ball', limit: 5 });
+    assert.equal(rows[0].dataSource, 'price_list');
+    assert.equal(rows[0].id, 'pi-1');
+  });
+
+  it('a price card for a size-dependent price says "from" and locks no single price', async () => {
+    const { st1PriceActionFromPricing } = await import('./st1PriceAction.js');
+    const card = st1PriceActionFromPricing({
+      status: 'ok',
+      result: { name: 'Jersey', sku: 'J', dataSource: 'pim', customerPrice: { amount: 20 }, cost: { amount: 10 }, priceVaries: true, priceRange: { min: 20, max: 24 }, vendorRates: [] },
+    });
+    assert.equal(card.item.priceVaries, true);
+    assert.equal(card.item.listMax, 24);
+    const { extractLockedQuoteFromHistory } = await import('../../src/lib/quoteLock.js');
+    const lock = extractLockedQuoteFromHistory([{ role: 'assistant', actions: [card] }]);
+    for (const item of lock?.items || []) assert.equal(item.quotedPrice ?? null, null);
+  });
+});

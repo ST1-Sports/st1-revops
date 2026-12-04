@@ -21,15 +21,11 @@ import { callPimTool, isPimMcpConfigured, PIM_MCP_TIMEOUT_MS } from './pimMcp.js
 import { rankPriceItems } from './priceSearch.js';
 
 export const PIM_SOURCE = 'ST1 PIM';
-export const PIM_TIMEOUT_MS = PIM_MCP_TIMEOUT_MS;
 // Upper bound for one whole lookup (search + pricing).
 export const PIM_SEARCH_BUDGET_MS = 12_000;
 // Products priced per search: each is one get_pricing call, run in parallel.
 const PRICED_PER_SEARCH = 8;
 const VARIANTS_PER_ROW = 20;
-
-/** Kept for callers and tests from the sign-in era; MCP keys need no session. */
-export function resetPimSessionCache() {}
 
 /**
  * Product ids passed in by tools are PIM codes ("PIM-03326"), base SKUs or
@@ -58,7 +54,7 @@ export function numOrNull(value) {
 // stock) stays null: never report it as in stock.
 const STOCK_STATUS = {
   in_stock: 'instock',
-  some_in_stock: 'instock',
+  some_in_stock: 'some_in_stock',
   backorder: 'onbackorder',
   out_of_stock: 'outofstock',
   discontinued: 'outofstock',
@@ -66,7 +62,7 @@ const STOCK_STATUS = {
 
 function stockStatusOf(lines, fallback) {
   const words = lines.map(l => l.stock).filter(Boolean);
-  if (words.includes('in_stock')) return 'instock';
+  if (words.includes('in_stock')) return words.every(w => w === 'in_stock') ? 'instock' : 'some_in_stock';
   if (words.includes('backorder')) return 'onbackorder';
   if (words.length && words.every(w => w === 'out_of_stock' || w === 'discontinued')) return 'outofstock';
   return STOCK_STATUS[fallback] || null;
@@ -107,6 +103,8 @@ export function mapPimProduct(product, lines = []) {
     // B2B price only (null when PIM has none — never Team Store / MSRP)
     ourPrice: numOrNull(rep?.price?.each ?? (lines.length ? null : range?.min)),
     priceRange: range,
+    // Sizes / colors at different B2B prices: one price can't be quoted for all of them
+    priceVaries: !!range && range.min !== range.max,
     priceSource: rep?.price?.source || (range ? 'b2b' : 'none'),
     teamStorePrice: numOrNull(rep?.reference?.teamStore),
     gmFloorPct: null,
@@ -115,14 +113,17 @@ export function mapPimProduct(product, lines = []) {
     belowCost: lines.some(l => l.belowCost) || undefined,
     approvalStatus: head.approvalStatus || null,
     lifecycleStatus: head.lifecycleStatus || null,
+    archived: head.archived || null,
     notes: uniq([...(head.notes || []), ...lines.flatMap(l => l.notes || [])]),
     url: head.url || null,
-    imageUrl: head.image || null,
+    imageUrl: head.image || head.images?.[0] || null,
     description: null,
     supplier: {
       id: null,
       name: rep?.cost?.vendor || 'ST1 PIM',
     },
+    // false when the PIM had no preferred vendor with a cost and took the cheapest
+    costPreferred: rep?.cost ? rep.cost.preferred !== false : null,
     otherVendorCosts: rep?.otherVendorCosts || [],
     variants: lines.slice(0, VARIANTS_PER_ROW).map(l => ({
       sku: l.sku,
@@ -197,7 +198,7 @@ function timeLeft(deadline) {
     err.code = 'pim_timeout';
     throw err;
   }
-  return Math.min(PIM_TIMEOUT_MS, remaining);
+  return Math.min(PIM_MCP_TIMEOUT_MS, remaining);
 }
 
 /** get_pricing lines grouped into one row per product, in first-seen order. */
@@ -212,26 +213,70 @@ function rowsFromLines(lines) {
 }
 
 /**
- * Search rows best match first: the PIM returns every product that has all the
- * words (approved first, then by name), so they're ranked by text score here;
- * rows the ranker scores 0 keep the PIM's order after the scored ones.
+ * Search rows best match first, with their text score: the PIM returns every
+ * product that has all the words (approved first, then by name), so they're
+ * ranked here; rows the ranker scores 0 keep the PIM's order after the others.
  */
 function rankSearchRows(products, q, sku) {
   const ranked = rankPriceItems(products, q, { sku });
-  const position = new Map(ranked.map((row, i) => [row.item, i]));
+  const scored = new Map(ranked.map((row, i) => [row.item, { i, score: row.score }]));
   return products
-    .map((p, i) => ({ p, key: position.has(p) ? position.get(p) : ranked.length + i }))
+    .map((p, i) => ({
+      p,
+      key: scored.has(p) ? scored.get(p).i : ranked.length + i,
+      score: scored.get(p)?.score ?? 0,
+    }))
     .sort((a, b) => a.key - b.key)
-    .map(row => row.p);
+    .map(({ p, score }) => ({ p, score }));
+}
+
+/** Words search_products dropped, minus a leading quantity ("15 spalding …"). */
+function ignoredWordsOf(found, q) {
+  const first = String(q).trim().split(/\s+/)[0];
+  return (found?.ignoredWords || []).filter(w => !(/^\d+$/.test(w) && w === first));
+}
+
+/**
+ * get_pricing lines per PIM code, in one call for all products (by PIM code:
+ * unique, and never another product's variant SKU). A truncated answer (the
+ * PIM returns at most 60 variants) may cut the last product short, so that one
+ * and any left out are asked for once more. Products whose pricing never comes
+ * back are simply missing from the map.
+ */
+async function priceProducts(products, deadline) {
+  const linesByCode = new Map();
+  let ask = products.map(p => p.code).filter(Boolean);
+  for (let attempt = 0; attempt < 2 && ask.length; attempt++) {
+    let pricing;
+    try {
+      pricing = await callPimTool('get_pricing', { skus: ask }, { timeoutMs: timeLeft(deadline) });
+    } catch {
+      break;
+    }
+    const lines = pricing?.lines || [];
+    for (const line of lines) {
+      const code = line.product?.code;
+      if (!code || !ask.includes(code)) continue;
+      if (!linesByCode.has(code)) linesByCode.set(code, []);
+      linesByCode.get(code).push(line);
+    }
+    if (!pricing?.truncated) break;
+    const cut = lines[lines.length - 1]?.product?.code;
+    if (cut) linesByCode.delete(cut);
+    ask = ask.filter(code => !linesByCode.has(code));
+  }
+  return linesByCode;
 }
 
 /**
  * Search the PIM and return price-item-shaped rows (cost / ourPrice / MAP /
  * stock / supplier / variants). A SKU or PIM code is looked up directly; text
- * is searched, ranked, and the best PRICED_PER_SEARCH products are priced and
- * returned. `priced: false` skips pricing (catalog cards don't show cost).
- * Throws when the PIM is unconfigured or unreachable; returns [] when it
- * answered but had nothing.
+ * is searched, ranked, and the best PRICED_PER_SEARCH products are priced in
+ * one call and returned (a product whose pricing fails is left out, so no row
+ * goes without its cost). Search rows carry `matchScore` and `pimIgnoredWords`
+ * so callers can tell a weak match. `priced: false` (catalog cards) prices
+ * nothing. Throws when the PIM is unconfigured or unreachable; returns [] when
+ * it answered but had nothing.
  */
 export async function searchPimProducts({ query, sku, productId, limit = 25, priced = true } = {}) {
   if (!isPimConfigured()) {
@@ -249,9 +294,15 @@ export async function searchPimProducts({ query, sku, productId, limit = 25, pri
   }
   const direct = ref || (sku && isSafePimId(sku) ? String(sku).trim() : null);
   if (direct) {
-    const pricing = await callPimTool('get_pricing', { skus: [direct] }, { timeoutMs: timeLeft(deadline) });
-    const rows = rowsFromLines(pricing?.lines);
-    if (rows.length || ref) return rows;
+    if (priced) {
+      const pricing = await callPimTool('get_pricing', { skus: [direct] }, { timeoutMs: timeLeft(deadline) });
+      const rows = rowsFromLines(pricing?.lines);
+      if (rows.length || ref) return rows;
+    } else {
+      const product = await callPimTool('get_product', { ref: direct }, { timeoutMs: timeLeft(deadline) });
+      if (product && !product.notFound) return [mapPimProduct(product, [])].filter(Boolean);
+      if (ref) return [];
+    }
   }
   if (q.length < 2) return [];
 
@@ -260,20 +311,16 @@ export async function searchPimProducts({ query, sku, productId, limit = 25, pri
   const products = found?.products || [];
   if (!products.length) return [];
 
+  const ignored = ignoredWordsOf(found, q);
+  const tag = (row, score) => row && Object.assign(row, { matchScore: score, pimIgnoredWords: ignored });
   const ranked = rankSearchRows(products, q, sku);
-  if (!priced) return ranked.map(p => mapPimProduct(p, [])).filter(Boolean);
+  if (!priced) return ranked.map(({ p, score }) => tag(mapPimProduct(p, []), score)).filter(Boolean);
 
-  // Only priced rows are returned, so no row claims "no dealer cost" just for not being priced
-  const toPrice = ranked.slice(0, PRICED_PER_SEARCH);
-  const pricing = await Promise.all(toPrice.map(async p => {
-    try {
-      return await callPimTool('get_pricing', { skus: [p.sku] }, { timeoutMs: timeLeft(deadline) });
-    } catch {
-      return null;
-    }
-  }));
-  return toPrice
-    .map((p, i) => mapPimProduct(p, pricing[i]?.lines || []))
+  const top = ranked.slice(0, PRICED_PER_SEARCH);
+  const linesByCode = await priceProducts(top.map(({ p }) => p), deadline);
+  return top
+    .filter(({ p }) => linesByCode.has(p.code))
+    .map(({ p, score }) => tag(mapPimProduct(p, linesByCode.get(p.code)), score))
     .filter(Boolean);
 }
 

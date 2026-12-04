@@ -283,8 +283,9 @@ export function extractLockedQuoteFromHistory(history) {
             name: a.item.name,
             sku: a.item.sku,
             cost: a.item.cost,
-            quotedPrice: a.item.list,
-            ourPrice: a.item.list,
+            // A price that varies by size isn't one price: don't hold the lowest for every size
+            quotedPrice: a.item.priceVaries ? null : a.item.list,
+            ourPrice: a.item.priceVaries ? null : a.item.list,
             map: a.item.map,
             brand: a.item.brand,
             supplier: a.item.supplier,

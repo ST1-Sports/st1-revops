@@ -119,7 +119,9 @@ describe('searchPimProducts / listPimSuppliers over the PIM MCP', () => {
     const rows = await searchPimProducts({ query: 'spalding basketball' });
     assert.deepEqual(rows.map(r => r.sku).sort(), ['AC-768191', 'AC-843371', 'X-99']);
     assert.equal(rows.find(r => r.sku === 'AC-768191').cost, 22.21);
-    assert.deepEqual(mock.state.requests.map(r => r.tool), ['search_products', 'get_pricing', 'get_pricing', 'get_pricing']);
+    // One batched get_pricing call, by PIM code
+    assert.deepEqual(mock.state.requests.map(r => r.tool), ['search_products', 'get_pricing']);
+    assert.deepEqual(mock.state.requests[1].args.skus.sort(), ['PIM-00099', 'PIM-03326', 'PIM-03328']);
     for (const req of mock.state.requests) {
       assert.equal(req.method, 'POST');
       assert.equal(req.rpcMethod, 'tools/call');
@@ -140,7 +142,64 @@ describe('searchPimProducts / listPimSuppliers over the PIM MCP', () => {
     assert.equal(rows[0].sku, 'AC-768191');
     assert.equal(rows.length, 8);
     assert.equal(rows.every(r => r.variants.length > 0), true, 'every returned row is priced');
-    assert.equal(mock.state.requests.filter(r => r.tool === 'get_pricing').length, 8);
+    const pricing = mock.state.requests.filter(r => r.tool === 'get_pricing');
+    assert.equal(pricing.length, 1);
+    assert.equal(pricing[0].args.skus.length, 8);
+  });
+
+  it("never prices a product with another product's lines (prices by PIM code)", async () => {
+    // Product B has a variant whose SKU is product A's base SKU
+    const a = pimProduct({ code: 'PIM-00010', sku: 'SHARED-1', name: 'Spalding Alpha Basketball', b2b: 10, cost: 5 });
+    const b = pimProduct({ code: 'PIM-00011', sku: 'B-1', name: 'Spalding Beta Basketball', b2b: 99, cost: 80 });
+    mock.state.handler = (tool, args) => {
+      if (tool === 'search_products') return { total: 1, shown: 1, products: [a.search] };
+      // A base-SKU lookup would wrongly come back with B's lines; a code lookup gives A's
+      const lines = args.skus.includes('PIM-00010') ? a.lines : b.lines;
+      return { lines };
+    };
+    const [row] = await searchPimProducts({ query: 'spalding alpha basketball' });
+    assert.equal(row.pimCode, 'PIM-00010');
+    assert.equal(row.ourPrice, 10);
+  });
+
+  it('leaves out a product whose pricing failed', async () => {
+    const catalog = pimCatalog([EXCEL, VARSITY]);
+    mock.state.handler = (tool, args) => {
+      if (tool === 'get_pricing') return { lines: EXCEL.lines };
+      return catalog(tool, args);
+    };
+    const rows = await searchPimProducts({ query: 'spalding basketball' });
+    assert.deepEqual(rows.map(r => r.sku), ['AC-768191']);
+  });
+
+  it('asks again for products cut off by a truncated pricing answer', async () => {
+    const catalog = pimCatalog([EXCEL, VARSITY]);
+    let calls = 0;
+    mock.state.handler = (tool, args) => {
+      if (tool !== 'get_pricing') return catalog(tool, args);
+      calls += 1;
+      if (calls === 1) return { lines: [...EXCEL.lines, VARSITY.lines[0]], truncated: 'Showing 60 of 70' };
+      return catalog(tool, args);
+    };
+    const rows = await searchPimProducts({ query: 'spalding basketball' });
+    assert.equal(calls, 2);
+    assert.deepEqual(rows.map(r => r.sku).sort(), ['AC-768191', 'AC-843371']);
+  });
+
+  it('marks words the PIM ignored, but not a leading quantity', async () => {
+    const catalog = pimCatalog([EXCEL]);
+    mock.state.handler = (tool, args) => (tool === 'search_products'
+      ? { ...catalog(tool, { query: 'excel' }), ignoredWords: ['15', '9999'] }
+      : catalog(tool, args));
+    const [row] = await searchPimProducts({ query: '15 excel 9999' });
+    assert.deepEqual(row.pimIgnoredWords, ['9999']);
+  });
+
+  it('flags a B2B price that differs by size', () => {
+    const lines = EXCEL.lines.map((l, i) => ({ ...l, price: { each: i ? 42 : 38.95, source: 'b2b_variant' } }));
+    const row = mapPimProduct(EXCEL.search, lines);
+    assert.equal(row.priceVaries, true);
+    assert.deepEqual(row.priceRange, { min: 38.95, max: 42 });
   });
 
   it('skips pricing for catalog lookups', async () => {
@@ -162,6 +221,16 @@ describe('searchPimProducts / listPimSuppliers over the PIM MCP', () => {
     const rows = await searchPimProducts({ productId: 'PIM-03326' });
     assert.deepEqual(rows.map(r => r.sku), ['AC-768191']);
     assert.deepEqual(mock.state.requests.map(r => r.tool), ['get_pricing']);
+  });
+
+  it('looks up a catalog card by SKU with get_product, not pricing', async () => {
+    mock.state.handler = (tool) => (tool === 'get_product'
+      ? { code: 'PIM-03326', name: 'Spalding Excel TF-500 Basketball', sku: 'AC-768191', b2bPrice: { min: 38.95, max: 38.95 }, images: ['https://img/1.jpg'], notes: [] }
+      : { lines: [] });
+    const rows = await searchPimProducts({ productId: 'PIM-03326', priced: false });
+    assert.deepEqual(mock.state.requests.map(r => r.tool), ['get_product']);
+    assert.equal(rows[0].ourPrice, 38.95);
+    assert.equal(rows[0].imageUrl, 'https://img/1.jpg');
   });
 
   it('falls back to a text search when a SKU is not found', async () => {
