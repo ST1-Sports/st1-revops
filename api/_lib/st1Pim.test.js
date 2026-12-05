@@ -1,154 +1,260 @@
-import { describe, it } from 'node:test';
+import { after, before, beforeEach, describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  configurePimMcp,
+  installPimMcpFetch,
+  pimCatalog,
+  pimProduct,
+} from './pimMcp.mock.js';
+import { resetPimMcpCircuit } from './pimMcp.js';
+import {
+  listPimSuppliers,
   mapPimProduct,
-  mapPimToCatalogProduct,
   mapPimSupplier,
+  mapPimToCatalogProduct,
   searchPimProducts,
-  unwrapProductList,
 } from './st1Pim.js';
 
-describe('unwrapProductList', () => {
-  it('accepts a bare array, wrapped keys, and a single product', () => {
-    const row = { id: 1, name: 'TF-5000', sku: 'AC-1' };
-    assert.deepEqual(unwrapProductList([row]), [row]);
-    assert.deepEqual(unwrapProductList({ products: [row] }), [row]);
-    assert.deepEqual(unwrapProductList({ data: [row] }), [row]);
-    assert.deepEqual(unwrapProductList({ items: [row] }), [row]);
-    assert.deepEqual(unwrapProductList(row), [row]);
-    assert.deepEqual(unwrapProductList(null), []);
-  });
+const EXCEL = pimProduct({
+  code: 'PIM-03326', sku: 'AC-768191', name: 'Spalding Excel TF-500 Basketball', brand: 'Spalding',
+  b2b: 38.95, cost: 22.21, msrp: 42.99, teamStore: 42.95, sizes: ['29.5"', '28.5"'],
+  otherVendorCosts: [{ vendor: 'Athletic Connection', vendorSku: '768191', landed: 33.1 }],
+});
+const VARSITY = pimProduct({
+  code: 'PIM-03328', sku: 'AC-843371', name: 'Spalding Varsity TF-150 Basketball', brand: 'Spalding',
+  b2b: 11.95, cost: 9, stock: 'in_stock',
+});
+const NO_B2B = pimProduct({
+  code: 'PIM-00099', sku: 'X-99', name: 'Spalding Draft Basketball', b2b: null, cost: 10,
+  msrp: 30, teamStore: 25, approvalStatus: 'draft', notes: ['Draft: not approved yet, data may be incomplete.'],
 });
 
 describe('mapPimProduct', () => {
-  it('maps the team-store catalog shape (sku, name, supplier, baseCost)', () => {
-    const item = mapPimProduct({
-      id: 44,
-      sku: 'AC-WC647929',
-      name: 'Wilson TF-5000 SZ5 SB NFHS',
-      brand: 'Wilson',
-      baseCost: '61.20',
-      sellPrice: 89.95,
-      map: 84.99,
-      msrp: 99.99,
-      quantityOnHand: 12,
-      supplier: { id: 9, name: 'Athletic Connection' },
-    });
-    assert.equal(item.sku, 'AC-WC647929');
-    assert.equal(item.name, 'Wilson TF-5000 SZ5 SB NFHS');
-    assert.equal(item.cost, 61.2);
-    assert.equal(item.ourPrice, 89.95);
-    assert.equal(item.map, 84.99);
-    assert.equal(item.msrp, 99.99);
-    assert.equal(item.inventory, 12);
-    assert.equal(item.stockStatus, 'instock');
-    assert.equal(item.supplier.name, 'Athletic Connection');
-    assert.equal(item.supplier.id, '9');
+  it('takes cost and B2B price from one variant, with the variants alongside', () => {
+    const row = mapPimProduct(EXCEL.search, EXCEL.lines);
+    assert.equal(row.id, 'PIM-03326');
+    assert.equal(row.sku, 'AC-768191');
+    assert.equal(row.dataSource, 'pim');
+    assert.equal(row.cost, 22.21);
+    assert.equal(row.ourPrice, 38.95);
+    assert.equal(row.msrp, 42.99);
+    assert.equal(row.teamStorePrice, 42.95);
+    assert.equal(row.supplier.name, 'Spalding');
+    assert.deepEqual(row.otherVendorCosts.map(c => c.vendor), ['Athletic Connection']);
+    assert.deepEqual(row.variants.map(v => v.options.Size), ['29.5"', '28.5"']);
+    assert.deepEqual(row.priceRange, { min: 38.95, max: 38.95 });
   });
 
-  it('marks zero inventory as out of stock', () => {
-    const item = mapPimProduct({ id: 1, name: 'Hurdle', sku: 'H-1', baseCost: 40, inventory: 0 });
-    assert.equal(item.stockStatus, 'outofstock');
-    assert.equal(item.inventory, 0);
+  it('never uses Team Store or MSRP as the price when there is no B2B price', () => {
+    const row = mapPimProduct(NO_B2B.search, NO_B2B.lines);
+    assert.equal(row.ourPrice, null);
+    assert.equal(row.priceSource, 'none');
+    assert.equal(row.approvalStatus, 'draft');
+    assert.deepEqual(row.notes, ['Draft: not approved yet, data may be incomplete.']);
+  });
+
+  it('keeps unknown stock unknown and maps in stock', () => {
+    assert.equal(mapPimProduct(EXCEL.search, EXCEL.lines).stockStatus, null);
+    assert.equal(mapPimProduct(VARSITY.search, VARSITY.lines).stockStatus, 'instock');
+  });
+
+  it('uses the search price range when pricing is missing', () => {
+    const row = mapPimProduct(VARSITY.search, []);
+    assert.equal(row.ourPrice, 11.95);
+    assert.equal(row.cost, null);
   });
 
   it('skips rows without a name or SKU', () => {
-    assert.equal(mapPimProduct({ id: 1, baseCost: 10 }), null);
-    assert.equal(mapPimProduct(null), null);
-  });
-
-  it('does not treat arbitrary named records as products', () => {
-    assert.equal(mapPimProduct({ id: 3, name: 'Athletic Connection', category: 'Track' }), null);
-    assert.equal(mapPimProduct({ id: 4, name: 'Jane Coach', email: 'j@example.com' }), null);
-    assert.equal(mapPimProduct({ id: 5, title: 'Cheyenne Mtn HS store', status: 'open' }), null);
-    assert.deepEqual(unwrapProductList({ id: 3, name: 'Athletic Connection' }), []);
+    assert.equal(mapPimProduct(null, []), null);
+    assert.equal(mapPimProduct({ code: 'PIM-1' }, []), null);
   });
 });
 
 describe('mapPimToCatalogProduct', () => {
-  it('exposes inventory but never dealer cost or MAP on the catalog card', () => {
-    const item = mapPimProduct({
-      id: 'p1',
-      sku: 'H-1',
-      name: 'Hurdle',
-      baseCost: 40,
-      sellPrice: 65,
-      map: 60,
-      quantityOnHand: 3,
-      supplier: { name: 'Spalding' },
+  it('keeps notes about cost off the catalog card', () => {
+    const product = mapPimToCatalogProduct({
+      ...mapPimProduct(NO_B2B.search, NO_B2B.lines),
+      notes: ['Draft: not approved yet, data may be incomplete.', 'Below cost: the B2B price is under our cost.', 'No vendor cost in PIM.'],
     });
-    const product = mapPimToCatalogProduct(item);
-    assert.equal(product.sku, 'H-1');
+    assert.deepEqual(product.notes, ['Draft: not approved yet, data may be incomplete.']);
+  });
+
+  it('never carries dealer cost or MAP on the catalog card', () => {
+    const product = mapPimToCatalogProduct(mapPimProduct(EXCEL.search, EXCEL.lines));
+    assert.equal(product.sku, 'AC-768191');
     assert.equal('cost' in product, false);
     assert.equal('map' in product, false);
     assert.equal('lastCost' in product, false);
-    assert.equal(product.price, 65);
+    assert.equal(product.price, 38.95);
     assert.equal(product.dataSource, 'pim');
-    assert.equal(product.inventory, 3);
-    assert.equal(product.supplier, 'Spalding');
     assert.equal(product.source.system, 'ST1 PIM');
+    assert.doesNotMatch(JSON.stringify(product), /22\.21|33\.1/);
   });
 });
 
 describe('mapPimSupplier', () => {
-  it('maps a supplier row', () => {
-    const s = mapPimSupplier({ id: 2, name: 'Frazier', category: 'Track' });
-    assert.equal(s.id, '2');
-    assert.equal(s.name, 'Frazier');
-    assert.equal(s.category, 'Track');
+  it('maps a PIM vendor', () => {
+    const s = mapPimSupplier({ code: 'spalding', name: 'Spalding', active: true, itemCount: 120 });
+    assert.deepEqual(s, { id: 'spalding', name: 'Spalding', category: null, rep: null, itemCount: 120, notes: null });
   });
 });
 
-describe('searchPimProducts', () => {
-  it('uses /admin/search when it returns relevant products', async () => {
-    const calls = [];
-    const session = {
-      async request(path) {
-        calls.push(path);
-        if (path.includes('/admin/products/search') || path.startsWith('/admin/search?q=')) {
-          return {
-            ok: true,
-            status: 200,
-            json: async () => ({
-              products: [{
-                id: 7,
-                sku: 'AC-TF5000',
-                name: 'Wilson TF-5000 SZ5 SB NFHS',
-                baseCost: 61.2,
-                supplier: { name: 'Athletic Connection' },
-              }],
-            }),
-          };
-        }
-        return { ok: false, status: 404, json: async () => null };
-      },
-    };
-    const rows = await searchPimProducts({ query: 'TF-5000 soccer ball', limit: 10, session });
-    assert.equal(rows.length, 1);
-    assert.equal(rows[0].sku, 'AC-TF5000');
-    assert.equal(rows[0].cost, 61.2);
-    assert.equal(calls.some(p => p.includes('/admin/products/search') || p.includes('/admin/search')), true);
+describe('searchPimProducts / listPimSuppliers over the PIM MCP', () => {
+  let mock;
+  before(() => { mock = installPimMcpFetch(); });
+  after(() => { mock.restore(); configurePimMcp(false); });
+  beforeEach(() => {
+    resetPimMcpCircuit();
+    mock.state.requests = [];
+    mock.state.handler = pimCatalog([EXCEL, VARSITY, NO_B2B], [{ code: 'spalding', name: 'Spalding', active: true, itemCount: 120 }]);
+    configurePimMcp(true);
   });
 
-  it('skips an unfiltered catalog dump that does not match the model', async () => {
-    const session = {
-      async request(path) {
-        if (path.startsWith('/admin/products')) {
-          return {
-            ok: true,
-            status: 200,
-            json: async () => Array.from({ length: 20 }, (_, i) => ({
-              id: i,
-              sku: `MISC-${i}`,
-              name: `Generic Cone ${i}`,
-              baseCost: 2,
-            })),
-          };
-        }
-        return { ok: false, status: 404, json: async () => null };
-      },
+  it('throws when the PIM is not configured', async () => {
+    configurePimMcp(false);
+    await assert.rejects(searchPimProducts({ query: 'basketball' }), { code: 'pim_not_configured' });
+  });
+
+  it('searches, then prices each product found', async () => {
+    const rows = await searchPimProducts({ query: 'spalding basketball' });
+    assert.deepEqual(rows.map(r => r.sku).sort(), ['AC-768191', 'AC-843371', 'X-99']);
+    assert.equal(rows.find(r => r.sku === 'AC-768191').cost, 22.21);
+    // One batched get_pricing call, by PIM code
+    assert.deepEqual(mock.state.requests.map(r => r.tool), ['search_products', 'get_pricing']);
+    assert.deepEqual(mock.state.requests[1].args.skus.sort(), ['PIM-00099', 'PIM-03326', 'PIM-03328']);
+    for (const req of mock.state.requests) {
+      assert.equal(req.method, 'POST');
+      assert.equal(req.rpcMethod, 'tools/call');
+      assert.equal(req.auth, 'Bearer pim_mcp_test');
+      assert.equal(req.signal instanceof AbortSignal, true);
+    }
+  });
+
+  it('ranks search results by match before pricing, and prices only the best 8', async () => {
+    const pump = pimProduct({ code: 'PIM-00001', sku: 'P-1', name: 'A Spalding Basketball Pump', b2b: 7.95, cost: 3 });
+    const fillers = Array.from({ length: 9 }, (_, i) => pimProduct({ code: `PIM-0010${i}`, sku: `F-${i}`, name: `B Spalding Basketball Net ${i}`, b2b: 5, cost: 2 }));
+    const catalog = pimCatalog([EXCEL, pump, ...fillers]);
+    mock.state.handler = (tool, args) => (tool === 'search_products'
+      // The PIM sorts by name, not relevance
+      ? { total: 11, shown: 11, products: [pump, ...fillers, EXCEL].map(p => p.search) }
+      : catalog(tool, args));
+    const rows = await searchPimProducts({ query: 'excel tf-500 basketball' });
+    assert.equal(rows[0].sku, 'AC-768191');
+    assert.equal(rows.length, 8);
+    assert.equal(rows.every(r => r.variants.length > 0), true, 'every returned row is priced');
+    const pricing = mock.state.requests.filter(r => r.tool === 'get_pricing');
+    assert.equal(pricing.length, 1);
+    assert.equal(pricing[0].args.skus.length, 8);
+  });
+
+  it("never prices a product with another product's lines (prices by PIM code)", async () => {
+    // Product B has a variant whose SKU is product A's base SKU
+    const a = pimProduct({ code: 'PIM-00010', sku: 'SHARED-1', name: 'Spalding Alpha Basketball', b2b: 10, cost: 5 });
+    const b = pimProduct({ code: 'PIM-00011', sku: 'B-1', name: 'Spalding Beta Basketball', b2b: 99, cost: 80 });
+    mock.state.handler = (tool, args) => {
+      if (tool === 'search_products') return { total: 1, shown: 1, products: [a.search] };
+      // A base-SKU lookup would wrongly come back with B's lines; a code lookup gives A's
+      const lines = args.skus.includes('PIM-00010') ? a.lines : b.lines;
+      return { lines };
     };
-    const rows = await searchPimProducts({ query: 'TF-5000', session });
-    assert.deepEqual(rows, []);
+    const [row] = await searchPimProducts({ query: 'spalding alpha basketball' });
+    assert.equal(row.pimCode, 'PIM-00010');
+    assert.equal(row.ourPrice, 10);
+  });
+
+  it('leaves out a product whose pricing failed', async () => {
+    const catalog = pimCatalog([EXCEL, VARSITY]);
+    mock.state.handler = (tool, args) => {
+      if (tool === 'get_pricing') return { lines: EXCEL.lines };
+      return catalog(tool, args);
+    };
+    const rows = await searchPimProducts({ query: 'spalding basketball' });
+    assert.deepEqual(rows.map(r => r.sku), ['AC-768191']);
+  });
+
+  it('asks again for products cut off by a truncated pricing answer', async () => {
+    const catalog = pimCatalog([EXCEL, VARSITY]);
+    let calls = 0;
+    mock.state.handler = (tool, args) => {
+      if (tool !== 'get_pricing') return catalog(tool, args);
+      calls += 1;
+      if (calls === 1) return { lines: [...EXCEL.lines, VARSITY.lines[0]], truncated: 'Showing 60 of 70' };
+      return catalog(tool, args);
+    };
+    const rows = await searchPimProducts({ query: 'spalding basketball' });
+    assert.equal(calls, 2);
+    assert.deepEqual(rows.map(r => r.sku).sort(), ['AC-768191', 'AC-843371']);
+  });
+
+  it('marks words the PIM ignored, but not a leading quantity', async () => {
+    const catalog = pimCatalog([EXCEL]);
+    mock.state.handler = (tool, args) => (tool === 'search_products'
+      ? { ...catalog(tool, { query: 'excel' }), ignoredWords: ['15', '9999'] }
+      : catalog(tool, args));
+    const [row] = await searchPimProducts({ query: '15 excel 9999' });
+    assert.deepEqual(row.pimIgnoredWords, ['9999']);
+  });
+
+  it('flags a B2B price that differs by size', () => {
+    const lines = EXCEL.lines.map((l, i) => ({ ...l, price: { each: i ? 42 : 38.95, source: 'b2b_variant' } }));
+    const row = mapPimProduct(EXCEL.search, lines);
+    assert.equal(row.priceVaries, true);
+    assert.deepEqual(row.priceRange, { min: 38.95, max: 42 });
+  });
+
+  it('skips pricing for catalog lookups', async () => {
+    const rows = await searchPimProducts({ query: 'spalding basketball', priced: false });
+    assert.equal(rows.length, 3);
+    assert.deepEqual(mock.state.requests.map(r => r.tool), ['search_products']);
+  });
+
+  it('leaves inactive vendors out', async () => {
+    mock.state.handler = pimCatalog([], [
+      { code: 'a', name: 'Active', active: true, itemCount: 1 },
+      { code: 'b', name: 'Gone', active: false, itemCount: 1 },
+    ]);
+    assert.deepEqual((await listPimSuppliers()).map(v => v.name), ['Active']);
+    assert.deepEqual((await listPimSuppliers({ includeInactive: true })).map(v => v.name), ['Active', 'Gone']);
+  });
+
+  it('looks up a SKU or PIM code directly', async () => {
+    const rows = await searchPimProducts({ productId: 'PIM-03326' });
+    assert.deepEqual(rows.map(r => r.sku), ['AC-768191']);
+    assert.deepEqual(mock.state.requests.map(r => r.tool), ['get_pricing']);
+  });
+
+  it('looks up a catalog card by SKU with get_product, not pricing', async () => {
+    mock.state.handler = (tool) => (tool === 'get_product'
+      ? { code: 'PIM-03326', name: 'Spalding Excel TF-500 Basketball', sku: 'AC-768191', b2bPrice: { min: 38.95, max: 38.95 }, images: ['https://img/1.jpg'], notes: [] }
+      : { lines: [] });
+    const rows = await searchPimProducts({ productId: 'PIM-03326', priced: false });
+    assert.deepEqual(mock.state.requests.map(r => r.tool), ['get_product']);
+    assert.equal(rows[0].ourPrice, 38.95);
+    assert.equal(rows[0].imageUrl, 'https://img/1.jpg');
+  });
+
+  it('falls back to a text search when a SKU is not found', async () => {
+    const rows = await searchPimProducts({ sku: 'NOPE-1', query: 'varsity' });
+    assert.deepEqual(rows.map(r => r.sku), ['AC-843371']);
+  });
+
+  it('never sends an unsafe productId', async () => {
+    await searchPimProducts({ productId: '../admin', query: '' });
+    assert.equal(mock.state.requests.length, 0);
+  });
+
+  it('returns [] when nothing matches', async () => {
+    assert.deepEqual(await searchPimProducts({ query: 'hurdle' }), []);
+  });
+
+  it('surfaces tool errors', async () => {
+    mock.state.handler = () => { throw new TypeError('fetch failed'); };
+    await assert.rejects(searchPimProducts({ query: 'basketball' }), TypeError);
+  });
+
+  it('lists vendors', async () => {
+    const vendors = await listPimSuppliers({ query: 'spal' });
+    assert.deepEqual(vendors.map(v => v.name), ['Spalding']);
+    assert.deepEqual(mock.state.requests[0].args, { query: 'spal' });
   });
 });

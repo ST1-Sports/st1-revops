@@ -178,6 +178,9 @@ const PRODUCT_SELECT = {
 
 export const PRICE_LIST_SOURCE = 'ST1 Price Lists';
 
+// Above any text score rankPriceItems gives, so PIM rows always pass the match floor.
+const PIM_MATCH_SCORE = 1_000_000;
+
 const COMP_PREFIX = '__COMPETITOR__:';
 
 const OWN_LIST = { active: true, NOT: { category: { startsWith: COMP_PREFIX } } };
@@ -258,45 +261,44 @@ function pimProductId(productId) {
 }
 
 /**
- * Ranked price lookup: ST1 PIM first, then the legacy dealer price lists.
+ * Price lookup: ST1 PIM first, then the legacy dealer price lists.
  *
  * The price lists are used whenever the PIM is unconfigured, errors, times
- * out, returns nothing, or returns only weak matches — so quoting is never
+ * out, or returns nothing — so quoting is never
  * worse than the price-list-only behaviour it replaces. Each row carries
  * dataSource: 'pim' | 'price_list' so agents and the UI can tell them apart.
  */
 export async function findPriceItems({ query, sku, productId, limit = 10 } = {}) {
   const q = String(query || sku || '').trim();
   if (q.length < 2 && !sku && !productId) return [];
-  const tokens = tokenizePriceQuery([q, sku].filter(Boolean).join(' '));
   const take = Math.min(80, Math.max(20, safeLimit(limit, 10, 25) * 4));
 
-  let pim = { hasGood: false, items: [] };
   const pimId = pimProductId(productId);
   try {
     const rows = await searchPimProducts({ query: q, sku, productId: pimId, limit: take });
-    const exact = pimId ? rows.filter(r => String(r.id) === pimId) : [];
-    if (exact.length) {
-      // An exact PIM id hit is authoritative regardless of text score.
-      return exact.slice(0, safeLimit(limit, 10, 25)).map(item => {
-        item.searchScore = Number.MAX_SAFE_INTEGER;
+    // The PIM's own search decides relevance (every word must match, plurals
+    // and quantities handled there), so its order is kept and every row counts
+    // as a good match. An id / SKU lookup returns only that product.
+    if (rows.length) {
+      // A weak PIM match (it dropped a word like a model number, or no row shares a
+      // word with the query) doesn't hide a strong price-list hit: never worse than before.
+      const top = rows[0];
+      if (top.pimIgnoredWords?.length || top.matchScore === 0) {
+        const floor = minAcceptableScore(tokenizePriceQuery([q, sku].filter(Boolean).join(' ')));
+        const listItems = await findPriceListItems({ query: q, sku, limit }).catch(() => []);
+        const strong = listItems.filter(it => (it.searchScore || 0) >= floor);
+        if (strong.length) return strong;
+      }
+      return rows.slice(0, safeLimit(limit, 10, 25)).map((item, i) => {
+        item.searchScore = PIM_MATCH_SCORE - i;
         return item;
       });
     }
-    pim = rankAndPick(rows, q, sku, tokens, limit);
-    if (pim.hasGood) return pim.items;
   } catch (err) {
     logPimFallback('findPriceItems', err);
   }
 
-  let listItems = [];
-  try {
-    listItems = await findPriceListItems({ query: q, sku, limit });
-  } catch (err) {
-    if (!pim.items.length) throw err;
-    console.warn('[price-lists] findPriceItems:', err.message);
-  }
-  return listItems.length ? listItems : pim.items;
+  return findPriceListItems({ query: q, sku, limit });
 }
 
 export async function findSuppliers({ query = '', limit = 10 } = {}) {
@@ -373,7 +375,8 @@ export async function findProducts({ query, productId, brand, sku, limit = 10 } 
   }
 
   try {
-    const pim = await searchPimProducts({ query: q || brand, sku, productId: pimProductId(productId), limit: take });
+    // Catalog cards carry no cost, so the products aren't priced (one PIM call, not nine)
+    const pim = await searchPimProducts({ query: q || brand, sku, productId: pimProductId(productId), limit: take, priced: false });
     let mapped = pim.map(mapPimToCatalogProduct).filter(Boolean);
     if (brand) {
       const b = String(brand).toLowerCase();

@@ -3,16 +3,21 @@
  * time-bounded PIM client, product-card cost redaction, and app_state
  * priceLists preservation.
  *
- * No network and no database: globalThis.fetch is mocked at the ST1 admin
- * API layer and globalThis.prisma is a small in-memory fake (prisma.js reuses
+ * No network and no database: globalThis.fetch is mocked at the PIM MCP
+ * endpoint (pimMcp.mock.js) and globalThis.prisma is a small in-memory fake (prisma.js reuses
  * globalThis.prisma outside production). Both are installed before the
  * modules under test are imported.
  */
 import { after, before, beforeEach, describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 
-const PIM_BASE = 'https://pim.test';
-process.env.ST1_ADMIN_API_BASE = PIM_BASE;
+import {
+  configurePimMcp,
+  installPimMcpFetch,
+  pimCatalog,
+  pimProduct,
+} from './pimMcp.mock.js';
+import { resetPimMcpCircuit } from './pimMcp.js';
 
 // ── In-memory Prisma fake ────────────────────────────────────────────────────
 const PRICE_ROWS = [
@@ -64,49 +69,29 @@ const fakePrisma = {
 };
 globalThis.prisma = fakePrisma;
 
-// ── ST1 admin API (PIM) fetch mock ───────────────────────────────────────────
-const realFetch = globalThis.fetch;
-let pim = null;
-function jsonResponse(status, body) {
-  return { ok: status >= 200 && status < 300, status, json: async () => body };
-}
+// ── ST1 PIM MCP fetch mock ───────────────────────────────────────────────────
+const mcp = installPimMcpFetch();
+const pim = mcp.state;
 function installPim(handler) {
-  pim = { requests: [], signIns: 0, handler };
+  pim.requests = [];
+  pim.handler = handler;
+  resetPimMcpCircuit();
 }
-globalThis.fetch = async (url, opts = {}) => {
-  const u = new URL(url);
-  if (u.origin !== PIM_BASE) throw new Error(`unexpected fetch to ${url}`);
-  if (!pim) throw new Error('PIM mock not installed');
-  const path = `${u.pathname}${u.search}`;
-  if (u.pathname === '/admin/signin') {
-    pim.signIns += 1;
-    return jsonResponse(200, { accessToken: 'tok' });
-  }
-  pim.requests.push({ path, method: opts.method || 'GET', signal: opts.signal });
-  return pim.handler(path, opts);
-};
+const configurePim = configurePimMcp;
 
-function configurePim(on) {
-  if (on) {
-    process.env.ST1_ADMIN_SERVICE_EMAIL = 'svc@example.com';
-    process.env.ST1_ADMIN_SERVICE_PASSWORD = 'pw';
-  } else {
-    delete process.env.ST1_ADMIN_SERVICE_EMAIL;
-    delete process.env.ST1_ADMIN_SERVICE_PASSWORD;
-  }
-}
-
-const PIM_TF5000 = {
-  id: 77,
+const PIM_TF5000 = pimProduct({
+  code: 'PIM-00077',
   sku: 'PIM-TF5000',
   name: 'Wilson TF-5000 SZ5 SB NFHS',
   brand: 'Wilson',
-  baseCost: 55.1,
-  sellPrice: 84.95,
+  b2b: 84.95,
+  cost: 55.1,
   map: 79.99,
-  quantityOnHand: 9,
-  supplier: { id: 9, name: 'Athletic Connection' },
-};
+  msrp: 99.95,
+  vendor: 'Athletic Connection',
+  stock: 'in_stock',
+});
+const TF5000_CATALOG = pimCatalog([PIM_TF5000]);
 
 let sources;
 let st1Pim;
@@ -125,15 +110,15 @@ before(async () => {
 });
 
 after(() => {
-  globalThis.fetch = realFetch;
+  mcp.restore();
+  configurePim(false);
 });
 
 beforeEach(() => {
-  st1Pim.resetPimSessionCache();
   db.priceItemCalls = 0;
   db.productCalls = [];
   db.supplierCalls = 0;
-  pim = null;
+  installPim(null);
   configurePim(true);
 });
 
@@ -149,7 +134,7 @@ describe('findPriceItems: PIM first, PriceItem fallback', () => {
   it('falls back to the price lists when the PIM errors', async () => {
     installPim(() => { throw new TypeError('fetch failed'); });
     const rows = await sources.findPriceItems({ query: 'TF-5000', limit: 5 });
-    assert.equal(pim.requests.length, 1, 'stops probing after a network error');
+    assert.equal(pim.requests.length, 1, 'stops after a network error');
     assert.equal(db.priceItemCalls > 0, true);
     assert.equal(rows[0].id, 'pi-1');
     assert.equal(rows[0].dataSource, 'price_list');
@@ -162,29 +147,44 @@ describe('findPriceItems: PIM first, PriceItem fallback', () => {
   });
 
   it('falls back to the price lists when the PIM has no match', async () => {
-    installPim(() => jsonResponse(404, null));
+    installPim(pimCatalog([]));
     const rows = await sources.findPriceItems({ query: 'TF-5000', limit: 5 });
     assert.equal(db.priceItemCalls > 0, true);
     assert.equal(rows[0].dataSource, 'price_list');
   });
 
-  it('falls back when the PIM only returns an unrelated catalog page', async () => {
-    installPim(() => jsonResponse(200, Array.from({ length: 20 }, (_, i) => ({ id: i, sku: `CONE-${i}`, name: `Cone ${i}`, baseCost: 2 }))));
-    const rows = await sources.findPriceItems({ query: 'TF-5000', limit: 5 });
-    assert.equal(pim.requests.length, 1, 'stops after the first endpoint that returned a product list');
-    assert.equal(rows[0].dataSource, 'price_list');
-  });
-
   it('returns PIM rows (and skips the price lists) when the PIM matches', async () => {
-    installPim(path => (path.startsWith('/admin/products/search')
-      ? jsonResponse(200, { products: [PIM_TF5000] })
-      : jsonResponse(404, null)));
+    installPim(TF5000_CATALOG);
     const rows = await sources.findPriceItems({ query: 'TF-5000', limit: 5 });
     assert.equal(db.priceItemCalls, 0);
     assert.equal(rows.length, 1);
     assert.equal(rows[0].sku, 'PIM-TF5000');
     assert.equal(rows[0].cost, 55.1);
+    assert.equal(rows[0].ourPrice, 84.95);
     assert.equal(rows[0].dataSource, 'pim');
+  });
+
+  it('get_st1_pricing quotes the PIM B2B price with our cost and margin', async () => {
+    installPim(TF5000_CATALOG);
+    const tool = registry.getTool('get_st1_pricing');
+    const out = await registry.invokeTool(tool, { productName: 'Wilson TF-5000' }, { scopes: new Set(['pricing:read']) });
+    assert.equal(out.result.dataSource, 'pim');
+    assert.equal(out.result.customerPrice.amount, 84.95);
+    assert.match(out.result.customerPrice.source, /B2B price/);
+    assert.equal(out.result.cost.amount, 55.1);
+    assert.equal(out.result.marginPct, 35.14);
+    assert.equal(out.result.pimCode, 'PIM-00077');
+    assert.equal(out.result.vendorRates[0].supplier, 'Athletic Connection');
+  });
+
+  it('get_st1_pricing has no selling price when the PIM has no B2B price', async () => {
+    installPim(pimCatalog([pimProduct({ code: 'PIM-00078', sku: 'PIM-TF6000', name: 'Wilson TF-6000', b2b: null, cost: 40, msrp: 99, map: 89, teamStore: 95 })]));
+    const tool = registry.getTool('get_st1_pricing');
+    const out = await registry.invokeTool(tool, { productName: 'Wilson TF-6000' }, { scopes: new Set(['pricing:read']) });
+    assert.equal(out.result.dataSource, 'pim');
+    assert.equal(out.result.customerPrice, null);
+    assert.equal(out.result.marginPct, null);
+    assert.equal(out.limitations.some(l => /No B2B price/.test(l)), true);
   });
 
   it('labels get_st1_pricing results with the source actually used', async () => {
@@ -197,39 +197,39 @@ describe('findPriceItems: PIM first, PriceItem fallback', () => {
   });
 });
 
-describe('ST1 PIM client is read-only, bounded, and signs in once', () => {
-  it('issues only GET lookups, each with an abort signal, and reuses one sign-in', async () => {
-    installPim(path => (path.startsWith('/admin/products?query=')
-      ? jsonResponse(200, { products: [PIM_TF5000] })
-      : jsonResponse(404, null)));
+describe('ST1 PIM client is read-only and bounded', () => {
+  it('only calls read-only PIM tools, each with an abort signal and the MCP key', async () => {
+    installPim(pimCatalog([PIM_TF5000], [{ code: 'ac', name: 'Athletic Connection', active: true, itemCount: 4000 }]));
     await sources.findPriceItems({ query: 'TF-5000', limit: 5 });
     await sources.findProducts({ query: 'TF-5000', limit: 5 });
     await sources.findSuppliers({ query: 'Athletic', limit: 5 });
-    assert.equal(pim.signIns, 1, 'one sign-in shared across lookups');
+    const readOnly = new Set(['search_products', 'get_product', 'get_pricing', 'get_availability', 'list_vendors']);
     assert.equal(pim.requests.length > 0, true);
     for (const req of pim.requests) {
-      assert.equal(req.method, 'GET', `${req.path} must be GET`);
-      assert.equal(req.signal instanceof AbortSignal, true, `${req.path} must carry a timeout signal`);
+      assert.equal(req.rpcMethod, 'tools/call');
+      assert.equal(readOnly.has(req.tool), true, `${req.tool} must be a read-only tool`);
+      assert.equal(req.auth, 'Bearer pim_mcp_test');
+      assert.equal(req.signal instanceof AbortSignal, true, `${req.tool} must carry a timeout signal`);
     }
-    assert.equal(pim.requests.some(r => r.method === 'POST'), false);
   });
 
-  it('rejects productIds with path characters before building /admin/products/{id}', async () => {
-    installPim(() => jsonResponse(404, null));
+  it('never sends a productId with path characters', async () => {
+    installPim(pimCatalog([]));
     for (const bad of ['../users', 'a/b', '..', '%2e%2e', 'id?x=1', 'id#x', ' 1 2 ']) {
       assert.equal(st1Pim.isSafePimId(bad), false, bad);
       await st1Pim.searchPimProducts({ productId: bad, query: '' }).catch(() => []);
     }
-    assert.equal(pim.requests.some(r => /^\/admin\/products\/[^?]/.test(r.path) && !r.path.startsWith('/admin/products/search')), false);
+    assert.equal(pim.requests.length, 0);
     assert.equal(st1Pim.isSafePimId('abc-123'), true);
     assert.equal(st1Pim.isSafePimId(42), true);
   });
 
-  it('looks up a safe productId directly and stops there', async () => {
-    installPim(path => (path === '/admin/products/77' ? jsonResponse(200, { product: PIM_TF5000 }) : jsonResponse(404, null)));
-    const rows = await sources.findPriceItems({ query: '77', productId: '77', limit: 5 });
+  it('looks up a PIM code directly and stops there', async () => {
+    installPim(TF5000_CATALOG);
+    const rows = await sources.findPriceItems({ query: 'PIM-00077', productId: 'PIM-00077', limit: 5 });
     assert.equal(rows[0].sku, 'PIM-TF5000');
-    assert.deepEqual(pim.requests.map(r => r.path), ['/admin/products/77']);
+    assert.deepEqual(pim.requests.map(r => r.tool), ['get_pricing']);
+    assert.deepEqual(pim.requests[0].args, { skus: ['PIM-00077'] });
   });
 
   it('get_st1_product schema accepts integer and string ids but not path characters', () => {
@@ -241,14 +241,13 @@ describe('ST1 PIM client is read-only, bounded, and signs in once', () => {
     assert.equal(schema.validateToolInput(tool, { productId: 0 }).ok, false);
   });
 
-  it('never sends an integer (synced-catalog) id to the PIM by-id endpoint', async () => {
-    installPim(() => jsonResponse(404, null));
+  it('never sends an integer (synced-catalog) id to the PIM as a product id', async () => {
+    installPim(pimCatalog([]));
     const rows = await sources.findProducts({ productId: 123, query: '123', limit: 1 });
     assert.equal(rows[0].id, 123);
     assert.equal(rows[0].dataSource, 'catalog');
-    assert.equal(pim.requests.some(r => r.path.startsWith('/admin/products/123')), false);
     await sources.findPriceItems({ query: '123', productId: 123, limit: 5 });
-    assert.equal(pim.requests.some(r => r.path.startsWith('/admin/products/123')), false);
+    assert.equal(pim.requests.some(r => r.tool === 'get_pricing' && (r.args.skus || []).includes('123')), false);
   });
 
   it('keeps the exact-ID catalog lookup for string or integer ids', async () => {
@@ -265,9 +264,7 @@ describe('ST1 PIM client is read-only, bounded, and signs in once', () => {
 
 describe('product results never carry dealer cost', () => {
   beforeEach(() => {
-    installPim(path => (path.startsWith('/admin/products/search')
-      ? jsonResponse(200, { products: [PIM_TF5000] })
-      : jsonResponse(404, null)));
+    installPim(TF5000_CATALOG);
   });
 
   it('get_st1_product with product:read only has no cost or map', async () => {
@@ -347,27 +344,18 @@ describe('/api/state preserves stored priceLists', () => {
 });
 
 describe('Edgar searches each requested item', () => {
-  const HURDLE = { id: 88, sku: 'PIM-H30', name: 'Gill Steel Hurdle 30in', baseCost: 39, sellPrice: 69, supplier: { name: 'Gill' } };
-  const DISCUS = { id: 89, sku: 'PIM-D1', name: 'Cantabrian Discus 1.6kg', baseCost: 30, sellPrice: 52, supplier: { name: 'Cantabrian' } };
+  const HURDLE = pimProduct({ code: 'PIM-00088', sku: 'PIM-H30', name: 'Gill Steel Hurdle 30in', b2b: 69, cost: 39, vendor: 'Gill' });
+  const DISCUS = pimProduct({ code: 'PIM-00089', sku: 'PIM-D1', name: 'Cantabrian Discus 1.6kg', b2b: 52, cost: 30, vendor: 'Cantabrian' });
 
-  it('runs one PIM query per item and merges the results', async () => {
-    installPim(path => {
-      if (!path.startsWith('/admin/products/search')) return jsonResponse(404, null);
-      const q = decodeURIComponent(new URL(`${PIM_BASE}${path}`).searchParams.get('q'));
-      if (q === 'hurdle') return jsonResponse(200, { products: [HURDLE] });
-      if (q === 'discus') return jsonResponse(200, { products: [DISCUS] });
-      return jsonResponse(200, { products: [] });
-    });
+  it('runs one PIM search per item and merges the results', async () => {
+    installPim(pimCatalog([HURDLE, DISCUS]));
     const { quoteSearchTerms } = await import('./quoteSearchTerms.js');
     const task = 'quote Cheyenne Mtn HS for 12 discus and a set of hurdles';
     const terms = quoteSearchTerms(task);
     const { matchedItems } = await edgar.fetchPriceData(task, { terms });
-    const searched = pim.requests
-      .filter(r => r.path.startsWith('/admin/products/search'))
-      .map(r => new URL(`${PIM_BASE}${r.path}`).searchParams.get('q'));
+    const searched = pim.requests.filter(r => r.tool === 'search_products').map(r => r.args.query);
     assert.deepEqual(searched.sort(), ['discus', 'hurdle']);
     assert.deepEqual(matchedItems.map(i => i.sku).sort(), ['PIM-D1', 'PIM-H30']);
-    assert.equal(pim.signIns, 1);
   });
 
   it('falls back to the price lists per item when the PIM is down', async () => {
@@ -376,5 +364,170 @@ describe('Edgar searches each requested item', () => {
     assert.equal(matchedItems.length > 0, true);
     assert.equal(matchedItems.every(i => i.dataSource === 'price_list'), true);
     assert.deepEqual(ownSuppliers.map(s => s.name), ['Athletic Connection']);
+  });
+});
+
+describe('no B2B price never becomes a price', () => {
+  const NO_B2B = pimProduct({ code: 'PIM-00078', sku: 'PIM-TF6000', name: 'Wilson TF-6000', b2b: null, cost: 40, msrp: 99, map: 89, teamStore: 95 });
+
+  it('the Scout price card and the quote lock get no list price', async () => {
+    installPim(pimCatalog([NO_B2B]));
+    const tool = registry.getTool('get_st1_pricing');
+    const out = await registry.invokeTool(tool, { productName: 'Wilson TF-6000' }, { scopes: new Set(['pricing:read']) });
+    const { st1PriceActionFromPricing } = await import('./st1PriceAction.js');
+    const card = st1PriceActionFromPricing(out);
+    assert.equal(card.item.list, null);
+    const { extractLockedQuoteFromHistory } = await import('../../src/lib/quoteLock.js');
+    const lock = extractLockedQuoteFromHistory([{ role: 'assistant', actions: [card] }]);
+    for (const item of lock?.items || []) {
+      assert.notEqual(item.quotedPrice, 99);
+      assert.notEqual(item.ourPrice, 99);
+    }
+  });
+
+  it('marks the best vendor as the cheapest, not the preferred one', async () => {
+    installPim(pimCatalog([pimProduct({
+      code: 'PIM-00079', sku: 'PIM-B1', name: 'Wilson Ball', b2b: 60, cost: 40, vendor: 'Wilson',
+      otherVendorCosts: [{ vendor: 'Athletic Connection', vendorSku: 'AC-B1', landed: 35 }],
+    })]));
+    const tool = registry.getTool('get_st1_pricing');
+    const out = await registry.invokeTool(tool, { productName: 'Wilson Ball' }, { scopes: new Set(['pricing:read']) });
+    assert.equal(out.result.cost.amount, 40);
+    const best = out.result.vendorRates.find(r => r.best);
+    assert.equal(best.supplier, 'Athletic Connection');
+    assert.equal(out.result.vendorRates.find(r => r.preferred).supplier, 'Wilson');
+    assert.equal(out.limitations.some(l => /preferred vendor \(Wilson\); Athletic Connection is cheaper/.test(l)), true);
+  });
+
+  it('Edgar leaves the price empty and warns instead of using MAP', () => {
+    const rows = [{ ...NO_B2B.search, ...{ name: 'Wilson TF-6000' }, dataSource: 'pim', cost: 40, ourPrice: null, map: 89, notes: [] }];
+    const lookup = edgar.buildItemLookup([], rows);
+    const out = edgar.enforceGuardrails({ lineItems: [{ name: 'Wilson TF-6000', qty: 2, cost: 40, quotedPrice: 0 }] }, lookup);
+    assert.equal(out.lineItems[0].quotedPrice, 0);
+    assert.equal(out.warnings.some(w => /no B2B price in the ST1 PIM/.test(w)), true);
+    assert.equal(out.warnings.some(w => /MAP/.test(w)), false);
+  });
+
+  it('Edgar keeps a price Matt named for a product with no B2B price', () => {
+    const rows = [{ name: 'Wilson TF-6000', dataSource: 'pim', cost: 40, ourPrice: null, map: 89, notes: [] }];
+    const lookup = edgar.buildItemLookup([], rows);
+    const out = edgar.enforceGuardrails({ lineItems: [{ name: 'Wilson TF-6000', qty: 1, cost: 40, quotedPrice: 75, userPriced: true }] }, lookup);
+    assert.equal(out.lineItems[0].quotedPrice, 75);
+  });
+});
+
+describe('Edgar sees PIM status and notes', () => {
+  it('warns on archived and draft products', () => {
+    const rows = [
+      { name: 'Old Hurdle', dataSource: 'pim', cost: 30, ourPrice: 60, notes: ["Archived on 2026-11-30: no longer sold, don't quote it."] },
+      { name: 'New Discus', dataSource: 'pim', cost: 20, ourPrice: 45, approvalStatus: 'draft', notes: [] },
+    ];
+    const lookup = edgar.buildItemLookup([], rows);
+    const out = edgar.enforceGuardrails({ lineItems: [
+      { name: 'Old Hurdle', qty: 1, cost: 30, quotedPrice: 60 },
+      { name: 'New Discus', qty: 1, cost: 20, quotedPrice: 45 },
+    ] }, lookup);
+    assert.equal(out.warnings.some(w => /Old Hurdle: archived/.test(w)), true);
+    assert.equal(out.warnings.some(w => /New Discus: draft/.test(w)), true);
+  });
+
+  it('formats B2B price, status, other vendors and notes for the model', () => {
+    const line = edgar.formatItem({
+      name: 'New Discus', sku: 'D-1', dataSource: 'pim', pimCode: 'PIM-00090', cost: 20, ourPrice: null,
+      approvalStatus: 'in_review', notes: ['In review: not approved yet.'],
+      otherVendorCosts: [{ vendor: 'Gill', landed: 22 }],
+    }, 'Cantabrian');
+    assert.match(line, /NO B2B PRICE/);
+    assert.match(line, /IN REVIEW/);
+    assert.match(line, /other vendors: Gill \$22\.00/);
+    assert.match(line, /notes: In review/);
+  });
+
+  it('uses a named vendor\'s cost from the PIM row', () => {
+    const rows = edgar.withNamedSupplierCost([
+      { name: 'Ball', dataSource: 'pim', cost: 40, supplier: { name: 'Wilson' }, otherVendorCosts: [{ vendor: 'Spalding', landed: 33 }], notes: [] },
+    ], 'spalding');
+    assert.equal(rows[0].cost, 33);
+    assert.equal(rows[0].supplier.name, 'Spalding');
+  });
+});
+
+describe('second review fixes', () => {
+  it('a price-card lock with no sell price does not hold a MAP price', () => {
+    const rows = [{ name: 'Wilson TF-6000', sku: 'PIM-TF6000', dataSource: 'pim', cost: 40, ourPrice: null, map: 79.99, notes: [] }];
+    const lookup = edgar.buildItemLookup([], rows);
+    const lock = [{ name: 'Wilson TF-6000', sku: 'PIM-TF6000', cost: 40, quotedPrice: null, ourPrice: null }];
+    const out = edgar.enforceGuardrails(
+      { lineItems: [{ name: 'Wilson TF-6000', sku: 'PIM-TF6000', qty: 12, cost: 40, quotedPrice: 79.99 }] },
+      lookup,
+      { skipLocked: lock },
+    );
+    assert.equal(out.lineItems[0].quotedPrice, 0);
+    assert.equal(out.warnings.some(w => /no B2B price in the ST1 PIM/.test(w)), true);
+  });
+
+  it('finds the PIM row by SKU when the model changes the name, and drops archived lines', () => {
+    const rows = [
+      { name: 'Spalding TF-1000', sku: 'AC-1', dataSource: 'pim', cost: 40, ourPrice: null, notes: [] },
+      { name: 'Old Hurdle', sku: 'H-9', dataSource: 'pim', cost: 30, ourPrice: 60, archived: '2026-11-30', notes: [] },
+    ];
+    const lookup = edgar.buildItemLookup([], rows);
+    const out = edgar.enforceGuardrails({ lineItems: [
+      { name: 'Spalding TF-1000 Basketball', sku: 'AC-1', qty: 1, cost: 40, quotedPrice: 59 },
+      { name: 'Old Hurdle 30in', sku: 'H-9', qty: 2, cost: 30, quotedPrice: 60 },
+    ] }, lookup);
+    assert.equal(out.lineItems[0].quotedPrice, 0);
+    assert.equal(out.lineItems[1].notFound, true);
+    assert.equal(out.lineItems[1].quotedPrice, 0);
+    assert.equal(out.totalRevenue, 0);
+  });
+
+  it('keeps a PIM B2B price under MAP and warns instead of raising it', () => {
+    const rows = [{ name: 'Ball', dataSource: 'pim', cost: 30, ourPrice: 35, map: 39.99, notes: [] }];
+    const lookup = edgar.buildItemLookup([], rows);
+    const out = edgar.enforceGuardrails({ lineItems: [{ name: 'Ball', qty: 1, cost: 30, quotedPrice: 35 }] }, lookup);
+    assert.equal(out.lineItems[0].quotedPrice, 35);
+    assert.equal(out.warnings.some(w => /below MAP \$39\.99/.test(w)), true);
+  });
+
+  it('still raises a price-list row to MAP, as before', () => {
+    const rows = [{ name: 'List Ball', dataSource: 'price_list', cost: 30, ourPrice: 35, map: 39.99 }];
+    const lookup = edgar.buildItemLookup([], rows);
+    const out = edgar.enforceGuardrails({ lineItems: [{ name: 'List Ball', qty: 1, cost: 30, quotedPrice: 35 }] }, lookup);
+    assert.equal(out.lineItems[0].quotedPrice, 39.99);
+  });
+
+  it('shows Edgar the price by size when it differs', () => {
+    const line = edgar.formatItem({
+      name: 'Jersey', dataSource: 'pim', cost: 10, ourPrice: 20, priceVaries: true, priceRange: { min: 20, max: 24 },
+      variants: [{ sku: 'J-S', options: { Size: 'S' }, price: 20 }, { sku: 'J-2XL', options: { Size: '2XL' }, price: 24 }],
+      notes: [],
+    }, 'Vendor');
+    assert.match(line, /B2B \$20\.00–\$24\.00 by size/);
+    assert.match(line, /sizes: S \$20\.00, 2XL \$24\.00/);
+  });
+
+  it('checks the price lists when the PIM dropped a word of the query', async () => {
+    const bat = pimProduct({ code: 'PIM-00200', sku: 'R-1', name: 'Wilson Generic Ball', b2b: 50, cost: 30 });
+    const catalog = pimCatalog([bat]);
+    installPim((tool, args) => (tool === 'search_products'
+      ? { ...catalog(tool, { query: 'wilson ball' }), ignoredWords: ['tf-5000'] }
+      : catalog(tool, args)));
+    const rows = await sources.findPriceItems({ query: 'Wilson TF-5000 ball', limit: 5 });
+    assert.equal(rows[0].dataSource, 'price_list');
+    assert.equal(rows[0].id, 'pi-1');
+  });
+
+  it('a price card for a size-dependent price says "from" and locks no single price', async () => {
+    const { st1PriceActionFromPricing } = await import('./st1PriceAction.js');
+    const card = st1PriceActionFromPricing({
+      status: 'ok',
+      result: { name: 'Jersey', sku: 'J', dataSource: 'pim', customerPrice: { amount: 20 }, cost: { amount: 10 }, priceVaries: true, priceRange: { min: 20, max: 24 }, vendorRates: [] },
+    });
+    assert.equal(card.item.priceVaries, true);
+    assert.equal(card.item.listMax, 24);
+    const { extractLockedQuoteFromHistory } = await import('../../src/lib/quoteLock.js');
+    const lock = extractLockedQuoteFromHistory([{ role: 'assistant', actions: [card] }]);
+    for (const item of lock?.items || []) assert.equal(item.quotedPrice ?? null, null);
   });
 });

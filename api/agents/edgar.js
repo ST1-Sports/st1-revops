@@ -21,6 +21,7 @@ import {
   hasNamedLineRates,
   matchLockedItem,
   mergeLockedItemsIntoRequest,
+  namesMatch,
   numOrNull,
   parseQuoteRates,
   userWantsNewCostSource,
@@ -48,8 +49,32 @@ function normalizePassedRates(rates) {
   }
 }
 
+/**
+ * A PIM row carries the preferred vendor's cost and the other vendors' costs. When Matt
+ * names a vendor that isn't the preferred one ("cost is from Spalding"), that vendor's
+ * cost is used for the row.
+ */
+export function withNamedSupplierCost(items, name) {
+  if (!name || !Array.isArray(items)) return items
+  const n = String(name).toLowerCase()
+  return items.map(item => {
+    if (item?.dataSource !== 'pim') return item
+    if (String(item.supplier?.name || '').toLowerCase().includes(n)) return item
+    const alt = (item.otherVendorCosts || []).find(c =>
+      !c.discontinued && c.landed != null && String(c.vendor || '').toLowerCase().includes(n))
+    if (!alt) return item
+    return {
+      ...item,
+      cost: Number(alt.landed),
+      lastCost: Number(alt.landed),
+      supplier: { id: null, name: alt.vendor },
+      notes: [...(item.notes || []), `Cost from ${alt.vendor} as asked (the PIM's preferred vendor is ${item.supplier?.name || 'another vendor'}).`],
+    }
+  })
+}
+
 function preferSupplierRows(items, name) {
-  return orderQuotePriceRows(items, { preferredSupplier: name || null })
+  return orderQuotePriceRows(withNamedSupplierCost(items, name), { preferredSupplier: name || null })
 }
 
 // ── Price data ────────────────────────────────────────────────────────────────
@@ -204,7 +229,9 @@ function buildSystem(ownSuppliers, matchedItems, memoryBlock, accountBlock, lock
 3. Standard price = "Our list price" — already reviewed by Matt. Use it as your default when he has not named a program/override price.
 4. Quantity discounts: only if cost is known; stay above GM floor unless Matt named a price.
 5. Not found: respond "Not in the ST1 PIM catalog — Matt will confirm pricing."
-6. Same model and size from more than one supplier: use the lowest dealer cost, marked BEST DEALER COST. Only use a higher-cost supplier if Matt named that supplier. Include inventory when the PIM has it so Matt knows what we can actually ship.
+6. Same model and size from more than one supplier: use the lowest dealer cost, marked BEST DEALER COST. Only use a higher-cost supplier if Matt named that supplier. For ST1 PIM rows the cost shown is the preferred vendor's: use it; "other vendors" are for comparison only unless Matt named one. Include inventory when the PIM has it so Matt knows what we can actually ship.
+7. ST1 PIM rows: "B2B $x" is our selling price ("Our list price"); quote it as is, even under MAP or the GM floor (say so in notes). When the B2B price differs by size ("B2B $a–$b by size"), quote each size at its own price from the sizes list — separate lines per price. A row marked NO B2B PRICE has no selling price: unless Matt named a price, set quotedPrice 0 and notes "No B2B price in the ST1 PIM — Matt sets the price". Never use MAP, MSRP or cost-plus-margin as its price.
+8. Pass on PIM notes in the line's notes: a DRAFT or IN REVIEW product is not approved yet; an ARCHIVED product is no longer sold — do not quote it (notFound true, notes "Archived in the ST1 PIM").
 
 === RESPONSE FORMAT ===
 Return valid JSON only (no prose outside the JSON):
@@ -235,7 +262,15 @@ Return valid JSON only (no prose outside the JSON):
   return `${intro}${priceSection}${acctSection}${memSection}${heldSection}${rules}`
 }
 
-function formatItem(item, supplierName, { best = false } = {}) {
+/** "archived" | "draft" | "in review" | null for a PIM row. */
+function pimStatusOf(item) {
+  if (item.archived || (item.notes || []).some(n => /^Archived\b/.test(n))) return 'archived'
+  if (item.approvalStatus === 'draft') return 'draft'
+  if (item.approvalStatus === 'in_review') return 'in review'
+  return null
+}
+
+export function formatItem(item, supplierName, { best = false } = {}) {
   const cost     = dec(item.cost)
   const ourPrice = dec(item.ourPrice)
   const map      = dec(item.map)
@@ -246,13 +281,36 @@ function formatItem(item, supplierName, { best = false } = {}) {
   if (item.category)    line += ` (${item.category})`
   if (supplierName)     line += ` [via ${supplierName}]`
   if (item.dataSource === 'price_list') line += ' [price list]'
+  const pim = item.dataSource === 'pim'
+  if (pim && item.pimCode) line += ` (${item.pimCode})`
   if (cost != null)     line += ` | cost $${cost.toFixed(2)}`
-  if (ourPrice != null) line += ` | list $${ourPrice.toFixed(2)}`
+  if (pim) {
+    const range = item.priceVaries ? item.priceRange : null
+    if (range) {
+      line += ` | B2B $${range.min.toFixed(2)}–$${range.max.toFixed(2)} by size`
+      const sizes = (item.variants || [])
+        .filter(v => v.price != null)
+        .slice(0, 12)
+        .map(v => `${Object.values(v.options || {}).join('/') || v.sku} $${Number(v.price).toFixed(2)}`)
+      if (sizes.length) line += ` | sizes: ${sizes.join(', ')}`
+    } else {
+      line += ourPrice != null ? ` | B2B $${ourPrice.toFixed(2)}` : ' | NO B2B PRICE'
+    }
+  } else if (ourPrice != null) {
+    line += ` | list $${ourPrice.toFixed(2)}`
+  }
   if (map != null)      line += ` | MAP $${map.toFixed(2)}`
   if (item.inventory != null) line += ` | on hand ${item.inventory}`
   else if (item.stockStatus)  line += ` | stock ${item.stockStatus}`
   line += ` | GM floor ${Math.round(floor * 100)}%`
   if (best)             line += ' | BEST DEALER COST'
+  if (pim) {
+    const status = pimStatusOf(item)
+    if (status) line += ` | ${status.toUpperCase()}`
+    const others = (item.otherVendorCosts || []).filter(c => !c.discontinued && c.landed != null)
+    if (others.length) line += ` | other vendors: ${others.map(c => `${c.vendor} $${Number(c.landed).toFixed(2)}`).join(', ')}`
+    if (item.notes?.length) line += ` | notes: ${item.notes.join(' ')}`
+  }
   return line + '\n'
 }
 
@@ -260,12 +318,16 @@ function formatItem(item, supplierName, { best = false } = {}) {
 
 // Build name → {map, gmFloorPct} from DB results so guardrails use real values,
 // not whatever Claude chose to echo back in its JSON output.
-function buildItemLookup(ownSuppliers, matchedItems) {
+export function buildItemLookup(ownSuppliers, matchedItems) {
   const lookup = new Map()
   const register = (item, supplierName) => {
     const key = item.name.toLowerCase()
     if (!lookup.has(key)) {
+      const pim = item.dataSource === 'pim'
       lookup.set(key, {
+        pim,
+        noB2bPrice:  pim && item.ourPrice == null,
+        pimStatus:   pim ? pimStatusOf(item) : null,
         map:         dec(item.map),
         gmFloorPct:  item.gmFloorPct ?? DEFAULT_FLOOR,
         category:    item.category || null,
@@ -277,17 +339,38 @@ function buildItemLookup(ownSuppliers, matchedItems) {
     }
   }
   for (const item of matchedItems) register(item, item.supplier?.name)
+  // The model may not echo the exact name: also find rows by SKU / PIM code
+  for (const item of matchedItems) {
+    const data = lookup.get(item.name.toLowerCase())
+    for (const ref of [item.sku, item.pimCode]) {
+      const key = ref ? `sku:${String(ref).toLowerCase()}` : null
+      if (key && !lookup.has(key)) lookup.set(key, data)
+    }
+  }
   return lookup
 }
 
-function enforceGuardrails(quote, itemLookup, { skipLocked = [] } = {}) {
+/** The matched row behind a quote line: by exact name, SKU / PIM code, then a close name. */
+export function lookupItem(itemLookup, item) {
+  if (!itemLookup || !item) return undefined
+  const byName = itemLookup.get(String(item.name || '').toLowerCase())
+  if (byName) return byName
+  const sku = item.sku ? `sku:${String(item.sku).toLowerCase()}` : null
+  if (sku && itemLookup.has(sku)) return itemLookup.get(sku)
+  for (const [key, data] of itemLookup) {
+    if (!key.startsWith('sku:') && item.name && namesMatch(key, item.name)) return data
+  }
+  return undefined
+}
+
+export function enforceGuardrails(quote, itemLookup, { skipLocked = [] } = {}) {
   const warnings = [...(quote.warnings || [])]
 
   const lineItems = (quote.lineItems || []).map(item => {
     if (item.notFound) return item
 
     const cost   = item.cost || 0
-    const dbData = itemLookup?.get(item.name?.toLowerCase())
+    const dbData = lookupItem(itemLookup, item)
     const floor  = dbData?.gmFloorPct ?? DEFAULT_FLOOR
     const map    = dbData?.map ?? (item.map || 0)   // DB is authoritative; Claude's echo is fallback
 
@@ -295,7 +378,28 @@ function enforceGuardrails(quote, itemLookup, { skipLocked = [] } = {}) {
     const minByMap = map > 0 ? map : 0
     const minPrice = Math.max(minByGm, minByMap)
     let   quoted   = item.quotedPrice || item.ourPrice || 0
-    const held = item.userPriced || (skipLocked.length && matchLockedItem(item, skipLocked))
+    // Held = Matt set the price, or an open quote holds a real sell price for this line.
+    // A lock made from a price card with no B2B price carries cost only: not a held price.
+    const lock = skipLocked.length ? matchLockedItem(item, skipLocked) : null
+    const held = item.userPriced || (lock && Number(lock.quotedPrice) > 0)
+
+    if (dbData?.pimStatus === 'archived') {
+      warnings.push(`${item.name}: archived in the ST1 PIM — no longer sold, don't quote it.`)
+      if (!item.userPriced) {
+        return { ...item, notFound: true, quotedPrice: 0, gmPct: null, notes: 'Archived in the ST1 PIM — no longer sold' }
+      }
+    } else if (dbData?.pimStatus) {
+      warnings.push(`${item.name}: ${dbData.pimStatus} in the ST1 PIM — not approved yet, check before sending.`)
+    }
+
+    // No B2B price in the PIM: never fill the price in from MAP / cost-plus. Matt sets it.
+    if (dbData?.noB2bPrice) {
+      if (!held) {
+        warnings.push(`${item.name}: no B2B price in the ST1 PIM — set the price before sending.`)
+        return { ...item, quotedPrice: 0, gmPct: null }
+      }
+      warnings.push(`${item.name}: no B2B price in the ST1 PIM — using the price you set ($${Number(quoted).toFixed(2)}).`)
+    }
 
     if (held) {
       if (cost > 0 && quoted > 0 && quoted < cost) {
@@ -312,11 +416,18 @@ function enforceGuardrails(quote, itemLookup, { skipLocked = [] } = {}) {
     }
 
     if (minPrice > 0 && quoted < minPrice) {
-      quoted = Math.round(minPrice * 100) / 100
-      if (map > 0 && minByMap >= minByGm) {
-        warnings.push(`${item.name}: price set to MAP minimum $${map.toFixed(2)}`)
+      if (dbData?.pim && quoted > 0) {
+        // The PIM's B2B price is the agreed selling price: keep it, flag it
+        warnings.push(map > 0 && quoted < map
+          ? `${item.name}: B2B price $${quoted.toFixed(2)} is below MAP $${map.toFixed(2)} — check before sending.`
+          : `${item.name}: B2B price $${quoted.toFixed(2)} is under the ${Math.round(floor * 100)}% GM floor (min $${minPrice.toFixed(2)}) — check before sending.`)
       } else {
-        warnings.push(`${item.name}: price raised to $${quoted.toFixed(2)} to meet ${Math.round(floor * 100)}% GM floor`)
+        quoted = Math.round(minPrice * 100) / 100
+        if (map > 0 && minByMap >= minByGm) {
+          warnings.push(`${item.name}: price set to MAP minimum $${map.toFixed(2)}`)
+        } else {
+          warnings.push(`${item.name}: price raised to $${quoted.toFixed(2)} to meet ${Math.round(floor * 100)}% GM floor`)
+        }
       }
     }
 
@@ -348,7 +459,7 @@ function buildCategoryBreakdown(lineItems, itemLookup) {
   const byKey = new Map()
   for (const item of lineItems) {
     if (item.notFound) continue
-    const dbData   = itemLookup?.get(item.name?.toLowerCase())
+    const dbData   = lookupItem(itemLookup, item)
     const category = dbData?.category || 'Uncategorized'
     const brand    = dbData?.brand || 'Unknown'
     const key      = `${category}::${brand}`

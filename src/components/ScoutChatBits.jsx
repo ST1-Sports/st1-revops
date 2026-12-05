@@ -342,14 +342,21 @@ export function ScoutPriceCard({ action, B, onQuote, creating, contacts }) {
             {competing.length ? <span> · {competing.length} dealer lists</span> : null}
           </div>
         </div>
-        {onQuote ? (
+        {onQuote && list != null ? (
           <QuoteCreateButton B={B} label="QUOTE THIS" creating={creating} open={formOpen} onToggle={() => setFormOpen(o => !o)} />
+        ) : onQuote ? (
+          <span style={{ fontFamily: "'Lexend',sans-serif", fontSize: 10, color: B.muted, maxWidth: 140, textAlign: 'right' }}>No B2B price — ask Scout to quote it with a price</span>
         ) : null}
       </div>
 
       <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr 1fr', gap: 8, padding: 12 }}>
         <Stat B={B} label="YOUR COST" value={money(cost) || '—'} hint={bestVendor ? `Best from ${bestVendor.supplier}` : null} />
-        <Stat B={B} label="LIST PRICE" value={money(list) || '—'} />
+        <Stat
+          B={B}
+          label="LIST PRICE"
+          value={list == null ? '—' : item.priceVaries ? `from ${money(list)}` : money(list)}
+          hint={list == null ? 'No B2B price' : item.priceVaries && item.listMax != null ? `up to ${money(item.listMax)} by size` : null}
+        />
         <Stat
           B={B}
           label="GROSS MARGIN"

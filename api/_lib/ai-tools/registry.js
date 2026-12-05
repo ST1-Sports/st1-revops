@@ -86,6 +86,28 @@ function numOrNull(v) {
   return Number.isFinite(n) ? n : null;
 }
 
+/**
+ * Vendor-cost rows for a PIM product. Our cost is the preferred vendor's (marked
+ * preferred); `best` marks the lowest cost, which may be another vendor.
+ */
+function pimVendorRates(item) {
+  const rows = [];
+  if (item.cost != null) {
+    rows.push({ name: item.name, sku: item.sku, brand: item.brand, supplier: item.supplier?.name || PIM_SOURCE, cost: item.cost, ourPrice: item.ourPrice ?? null, map: item.map ?? null, preferred: item.costPreferred !== false });
+  }
+  for (const other of item.otherVendorCosts || []) {
+    if (other.discontinued) continue;
+    const cost = numOrNull(other.landed);
+    if (cost == null) continue;
+    rows.push({ name: item.name, sku: other.vendorSku || item.sku, brand: item.brand, supplier: other.vendor, cost, ourPrice: item.ourPrice ?? null, map: item.map ?? null, preferred: false });
+  }
+  let bestIndex = -1;
+  rows.forEach((row, i) => {
+    if (bestIndex < 0 || row.cost < rows[bestIndex].cost) bestIndex = i;
+  });
+  return rows.map((row, i) => ({ ...row, best: i === bestIndex }));
+}
+
 async function getSt1Pricing(input) {
   const query = queryFromProductInput(input);
   if (!query && !input.productId) {
@@ -104,26 +126,36 @@ async function getSt1Pricing(input) {
   const floor = minAcceptableScore(tokens);
   let primaryList = listItems.find(it => (it.searchScore || 0) >= floor) || null;
   if (primaryList) {
-    const vendorRates = vendorRatesFor(listItems, primaryList);
-    const best = vendorRates.find(row => row.best) || vendorRates[0] || null;
-    if (best?.cost != null) {
-      const cheaper = listItems.find(it =>
-        (it.supplier?.name || 'Unknown list') === best.supplier
-        && (it.sku || null) === (best.sku || null)
-        && dealerCostOf(it) === best.cost
-      );
-      if (cheaper) primaryList = cheaper;
-    }
     const fromPim = primaryList.dataSource === 'pim';
+    let vendorRates;
+    if (fromPim) {
+      // The PIM already picked our cost (preferred vendor); the others are for comparison.
+      vendorRates = pimVendorRates(primaryList);
+    } else {
+      vendorRates = vendorRatesFor(listItems, primaryList);
+      const best = vendorRates.find(row => row.best) || vendorRates[0] || null;
+      if (best?.cost != null) {
+        const cheaper = listItems.find(it =>
+          (it.supplier?.name || 'Unknown list') === best.supplier
+          && (it.sku || null) === (best.sku || null)
+          && dealerCostOf(it) === best.cost
+        );
+        if (cheaper) primaryList = cheaper;
+      }
+    }
+    const best = vendorRates.find(row => row.best) || vendorRates[0] || null;
     const sourceName = fromPim ? PIM_SOURCE : PRICE_LIST_SOURCE;
     const rowWord = fromPim ? 'PIM product' : 'price-list row';
     const cost = numOrNull(primaryList.cost ?? primaryList.lastCost);
     const ourPrice = numOrNull(primaryList.ourPrice);
     const mapPrice = numOrNull(primaryList.map);
     const msrp = numOrNull(primaryList.msrp);
-    const customerPrice = ourPrice ?? mapPrice ?? msrp;
+    // PIM: the B2B price is the only selling price; MAP / MSRP / Team Store are reference only.
+    const customerPrice = fromPim ? ourPrice : (ourPrice ?? mapPrice ?? msrp);
     const bestNote = vendorRates.length > 1 && best?.cost != null
-      ? `Best dealer cost is $${Number(best.cost).toFixed(2)} from ${best.supplier}.`
+      ? (fromPim && !best.preferred
+        ? `Our cost uses the preferred vendor (${primaryList.supplier?.name}); ${best.supplier} is cheaper at $${Number(best.cost).toFixed(2)}.`
+        : `Best dealer cost is $${Number(best.cost).toFixed(2)} from ${best.supplier}.`)
       : null;
     return ok('get_st1_pricing', {
       status: 'ok',
@@ -137,7 +169,7 @@ async function getSt1Pricing(input) {
         currency: 'USD',
         dataSource: primaryList.dataSource || null,
         cost: cost == null ? null : { amount: cost, source: `${sourceName} (dealer cost)` },
-        customerPrice: customerPrice == null ? null : { amount: customerPrice, source: ourPrice != null ? `${sourceName} (our price)` : mapPrice != null ? `${sourceName} (MAP)` : `${sourceName} (MSRP)` },
+        customerPrice: customerPrice == null ? null : { amount: customerPrice, source: fromPim ? `${sourceName} (B2B price)` : ourPrice != null ? `${sourceName} (our price)` : mapPrice != null ? `${sourceName} (MAP)` : `${sourceName} (MSRP)` },
         regularPrice: msrp,
         salePrice: ourPrice,
         onSale: null,
@@ -147,6 +179,17 @@ async function getSt1Pricing(input) {
         stockStatus: primaryList.stockStatus || null,
         updatedAt: primaryList.updatedAt || null,
         vendorRates,
+        ...(fromPim ? {
+          pimCode: primaryList.pimCode || null,
+          approvalStatus: primaryList.approvalStatus || null,
+          priceRange: primaryList.priceRange || null,
+          priceVaries: !!primaryList.priceVaries,
+          teamStorePrice: primaryList.teamStorePrice ?? null,
+          belowCost: !!primaryList.belowCost,
+          notes: primaryList.notes || [],
+          url: primaryList.url || null,
+          variants: primaryList.variants || [],
+        } : {}),
         matches: listItems.map(it => ({
           name: it.name,
           sku: it.sku,
@@ -159,14 +202,32 @@ async function getSt1Pricing(input) {
           inventory: numOrNull(it.inventory),
           stockStatus: it.stockStatus || null,
           dataSource: it.dataSource || null,
+          ...(it.dataSource === 'pim' ? {
+            pimCode: it.pimCode || null,
+            approvalStatus: it.approvalStatus || null,
+            priceRange: it.priceRange || null,
+            belowCost: !!it.belowCost,
+            notes: it.notes || [],
+          } : {}),
         })),
       },
       sources: [source(sourceName, { recordId: primaryList.id, supplier: primaryList.supplier?.name || null })],
       limitations: [
         fromPim ? null : 'From the legacy dealer price lists — the ST1 PIM was unavailable or had no match.',
         cost == null ? `Dealer cost was not set on this ${rowWord}.` : null,
-        customerPrice == null ? `Our price / MAP / MSRP were not set on this ${rowWord}.` : null,
+        customerPrice == null
+          ? (fromPim
+            ? 'No B2B price in the ST1 PIM: there is no selling price to quote. Team Store / MSRP are reference only.'
+            : `Our price / MAP / MSRP were not set on this ${rowWord}.`)
+          : null,
         bestNote,
+        fromPim && primaryList.pimIgnoredWords?.length
+          ? `No PIM product matched "${primaryList.pimIgnoredWords.join(' ')}"; these are the closest matches.`
+          : null,
+        fromPim && primaryList.priceVaries
+          ? `The B2B price differs by size/color ($${primaryList.priceRange.min.toFixed(2)}–$${primaryList.priceRange.max.toFixed(2)}): price each one from its variant.`
+          : null,
+        ...(fromPim ? primaryList.notes || [] : []),
       ].filter(Boolean),
     });
   }
@@ -190,17 +251,18 @@ async function getSt1Pricing(input) {
   const primaryProduct = products[0] || null;
   if (!primaryZoho && !primaryProduct) {
     return notFound('get_st1_pricing', input, zoho.sources || [], [
-      isPimConfigured() ? null : 'ST1 PIM credentials are not configured (ST1_ADMIN_SERVICE_EMAIL / ST1_ADMIN_SERVICE_PASSWORD).',
+      isPimConfigured() ? null : 'ST1 PIM is not configured (PIM_MCP_URL / PIM_MCP_KEY).',
       zoho.configured === false ? 'Zoho Books is not configured for item cost lookup.' : null,
       'No matching item in the ST1 PIM catalog, dealer price lists, product catalog, or Zoho Books.',
     ].filter(Boolean));
   }
 
+  // A PIM catalog card's regularPrice is MSRP: reference only, never the selling price
+  const pimCard = primaryProduct?.dataSource === 'pim';
   const customerPrice =
     primaryZoho?.rate ??
     primaryProduct?.salePrice ??
-    primaryProduct?.price ??
-    primaryProduct?.regularPrice ??
+    (pimCard ? null : primaryProduct?.price ?? primaryProduct?.regularPrice) ??
     null;
   const cost = primaryZoho?.purchaseRate ?? null;
 
@@ -211,7 +273,9 @@ async function getSt1Pricing(input) {
     brand: primaryZoho?.brand || primaryProduct?.brand || input.brand || null,
     currency: primaryZoho?.currency || 'USD',
     cost: cost == null ? null : { amount: cost, source: 'Zoho Books purchase rate' },
-    customerPrice: customerPrice == null ? null : { amount: customerPrice, source: primaryZoho?.rate != null ? 'Zoho Books rate' : 'ST1 product catalog price' },
+    customerPrice: customerPrice == null ? null : { amount: customerPrice, source: primaryZoho?.rate != null ? 'Zoho Books rate' : pimCard ? `${PIM_SOURCE} (B2B price)` : 'ST1 product catalog price' },
+    // Only set for a PIM card, so the price card never falls back to its MSRP
+    ...(pimCard && primaryZoho?.rate == null ? { dataSource: 'pim' } : {}),
     regularPrice: primaryProduct?.regularPrice ?? null,
     salePrice: primaryProduct?.salePrice ?? null,
     onSale: primaryProduct?.onSale ?? null,

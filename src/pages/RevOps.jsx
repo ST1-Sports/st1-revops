@@ -313,6 +313,7 @@ function sharedCreatePriceQuoteInZoho(action,key,setSQ,setApprovedQuotes,setQuot
 const item=action.item||{};
 const form=quoteFieldsFromForm(fields);
 if(!form.customer_name){ctx.toast("School or account name is required","error");return;}
+if(item.list==null){ctx.toast("No B2B price in the ST1 PIM — set a price before quoting","error");return;}
 const qty=Number.isFinite(form.qty)&&form.qty>0?form.qty:1;
 return sharedCreateQuoteNow({
 customer_name:form.customer_name,
