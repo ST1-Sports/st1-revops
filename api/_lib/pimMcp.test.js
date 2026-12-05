@@ -92,6 +92,16 @@ describe('callPimTool', () => {
     await assert.rejects(callPimTool('get_pricing', {}), { code: 'pim_unavailable' });
   });
 
+  it("doesn't open the circuit when a slow call was allowed to be slow", async () => {
+    respond = () => { const e = new Error('timed out'); e.name = 'TimeoutError'; throw e; };
+    await assert.rejects(
+      callPimTool('search_products', {}, { timeoutMs: 15000, timeoutMarksDown: false }),
+      { name: 'TimeoutError' },
+    );
+    respond = () => rpc(textResult({ ok: 1 }));
+    assert.deepEqual(await callPimTool('get_pricing', {}), { ok: 1 });
+  });
+
   it('is not configured without URL and key', async () => {
     configurePimMcp(false);
     await assert.rejects(callPimTool('search_products', {}), { code: 'pim_not_configured' });

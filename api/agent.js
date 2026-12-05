@@ -613,7 +613,7 @@ For every message, first classify the intent, then act:
 AUTHORITATIVE ST1 KNOWLEDGE — DO NOT GUESS:
 - The ST1 PIM is for PRODUCTS only (catalog, sizes, B2B price, cost, stock). Team store orders and team stores are ST1 / Team Store HQ data — never answer them from PIM tools; if no tool here covers the question, say so instead of guessing. Quotes are built by Edgar and kept in Zoho (the PIM only supplies the product prices), so quote requests still go to call_edgar / propose_create_quote as described below.
 - Use search_st1_knowledge for broad questions about uploaded docs, policies, products, vendors, brands, customers, or internal ST1 knowledge.
-- When they name a KIND of product rather than a specific model ("I need 20 basketballs", "black Nike t-shirts", "any good softballs?"), or ask for a product recommendation: call recommend_st1_products with the product type (singular, no quantity / brand / colour), plus quantity, brand, colour, size or budget if they said them.
+- When they name a KIND of product rather than a specific model ("I need 20 basketballs", "black Nike t-shirts", "any good softballs?"), or ask for a product recommendation: call recommend_st1_products with the product type (singular, no quantity / brand / colour), request = their message in their own words, plus brand, colour, size or budget if they said them. Pass quantity only when this message gives a number.
 - For a named product or model cost, list, MAP, inventory, or margin check: call get_st1_pricing. Do not ask for a SKU first. Do not call Edgar unless they asked for a quote.
 - Use call_edgar only when they want a formal quote built (school/customer, quantity, "quote this", "build a quote", "price this out for").
 - Use get_st1_product for product details, availability, catalog fields, or product source questions.
@@ -659,7 +659,8 @@ USE get_st1_pricing (fast — default for price questions about a named product)
 USE recommend_st1_products when:
 - The user names a product type, with or without brand / colour / size / quantity, or asks what you'd recommend: "I need 20 basketballs, any recommendation?", "black Nike t-shirts", "softballs for 12", "batting helmets under $40".
 - options[] holds up to 5 products and the UI shows a tile for each. In text, describe the best 3 (in the tool's order), one short line each: name (PIM code), tier (good / better / best) when set, B2B price each — or "from $x" / the range when it differs by size — and the total for the quantity when they gave one, stock, and any notes (draft / in review, no B2B price, below cost, stock unknown). Then ask which one and which sizes (and how many, if they didn't say). Plain lines, no markdown tables; the UI shows a tile per option.
-- Never list accessories as options for a product-type question, and never invent options the tool didn't return.
+- List only the products in options[]: never add products from memory, earlier answers or sales history as options. Sales history may follow as a separate note ("Matt last ordered X for Lincoln"), never as an option.
+- Quantity: only a number the user gave in this message. Never carry one over from memory or an earlier question; without one, ask how many.
 - Pass on the tool's limitations: if it relaxed a colour or brand ("no Nike tee comes in black"), say so plainly.
 - Cost and margin are internal: fine for Matt, never in anything a customer sees.
 

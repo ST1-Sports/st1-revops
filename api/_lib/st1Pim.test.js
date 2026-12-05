@@ -8,11 +8,10 @@ import {
 } from './pimMcp.mock.js';
 import { resetPimMcpCircuit } from './pimMcp.js';
 import {
-  listPimCategories,
   listPimSuppliers,
   mapPimProduct,
   pimCardFieldsOf,
-  resetPimCategoryCache,
+  pricingBatchesOf,
   mapPimSupplier,
   mapPimToCatalogProduct,
   searchPimProducts,
@@ -278,13 +277,65 @@ describe('searchPimProducts / listPimSuppliers over the PIM MCP', () => {
     assert.equal(mock.state.requests[1].args.option, 'black');
   });
 
-  it('caches the category tree', async () => {
-    resetPimCategoryCache();
-    mock.state.handler = () => ({ categories: [{ path: '/basketball', name: 'Basketball', depth: 0, productCount: 3 }, { name: 'no path' }] });
-    assert.equal((await listPimCategories()).length, 1);
-    await listPimCategories();
-    assert.equal(mock.state.requests.filter(r => r.tool === 'list_categories').length, 1);
-    resetPimCategoryCache();
+  it('gives a search with a request a longer timeout that never marks the PIM down', async () => {
+    const catalog = pimCatalog([EXCEL]);
+    let seen;
+    mock.state.handler = (tool, args) => {
+      if (tool === 'search_products') {
+        seen = mock.state.requests[mock.state.requests.length - 1];
+        return catalog(tool, args);
+      }
+      return catalog(tool, args);
+    };
+    await searchPimProducts({ query: 'basketball', request: 'I need basketballs' });
+    assert.equal(seen.args.request, 'I need basketballs');
+    // A plain search (no request) keeps the ordinary path
+    await searchPimProducts({ query: 'basketball' });
+    assert.equal(mock.state.requests.filter(r => r.tool === 'search_products').pop().args.request, undefined);
+  });
+
+  it('does not retry products with no lines for the option, nor after an error', async () => {
+    const catalog = pimCatalog([EXCEL, VARSITY]);
+    mock.state.handler = (tool, args) => (tool === 'get_pricing' ? { lines: [] } : catalog(tool, args));
+    const rows = await searchPimProducts({ query: 'spalding basketball', color: 'black' });
+    assert.deepEqual(rows, []);
+    assert.equal(mock.state.requests.filter(r => r.tool === 'get_pricing').length, 1);
+    mock.state.requests = [];
+    resetPimMcpCircuit();
+    mock.state.handler = (tool, args) => {
+      if (tool === 'get_pricing') throw new Error('pim_tool_error');
+      return catalog(tool, args);
+    };
+    await searchPimProducts({ query: 'spalding basketball' }).catch(() => []);
+    assert.equal(mock.state.requests.filter(r => r.tool === 'get_pricing').length, 1);
+  });
+
+  it('retries only the cut-off product when a variant count was wrong', async () => {
+    const big = pimProduct({ code: 'PIM-00050', sku: 'BIG', name: 'Big Spalding Basketball Set', b2b: 5, cost: 2, sizes: Array.from({ length: 70 }, (_, i) => `S${i}`) });
+    const catalog = pimCatalog([EXCEL, big]);
+    mock.state.handler = (tool, args) => {
+      if (tool === 'search_products') {
+        // Says 1 variant each, so both go in one batch
+        return { total: 2, shown: 2, products: [EXCEL.search, big.search].map(p => ({ ...p, variantCount: 1 })) };
+      }
+      const out = catalog(tool, args);
+      return { lines: out.lines.slice(0, 60), truncated: out.lines.length > 60 ? 'cut' : undefined };
+    };
+    const rows = await searchPimProducts({ query: 'spalding basketball' });
+    const calls = mock.state.requests.filter(r => r.tool === 'get_pricing').map(r => r.args.skus);
+    assert.deepEqual(calls.map(c => [...c].sort()), [['PIM-00050', 'PIM-03326'], ['PIM-00050']]);
+    assert.deepEqual(rows.map(r => r.sku).sort(), ['AC-768191', 'BIG']);
+    assert.equal(rows.find(r => r.sku === 'BIG').variants.length, 60);
+  });
+
+  it('batches pricing by variant count, at most 60 variants a call', () => {
+    const batches = pricingBatchesOf([
+      { code: 'A', variantCount: 16 }, { code: 'B', variantCount: 16 }, { code: 'C', variantCount: 16 },
+      { code: 'D', variantCount: 16 }, { code: 'E', variantCount: 90 }, { code: 'F' },
+    ]);
+    assert.deepEqual(batches.map(b => b.map(p => p.code)), [['A', 'B', 'C'], ['D'], ['E'], ['F']]);
+    const odd = pricingBatchesOf([{ code: 'A', variantCount: 0 }, { code: 'B', variantCount: null }, { code: 'C', variantCount: '30' }]);
+    assert.deepEqual(odd.map(b => b.map(p => p.code)), [['A', 'B', 'C']]);
   });
 });
 

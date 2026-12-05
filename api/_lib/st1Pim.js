@@ -25,6 +25,12 @@ export const PIM_SOURCE = 'ST1 PIM';
 export const PIM_SEARCH_BUDGET_MS = 12_000;
 // Products priced per search: each is one get_pricing call, run in parallel.
 const PRICED_PER_SEARCH = 8;
+// Variants one get_pricing call returns at most (the PIM's MCP_MAX_VARIANTS)
+export const PIM_PRICING_MAX_VARIANTS = 60;
+// A search the PIM checks against the request (Jev, up to 1,000 questions, its own 4 s
+// budget) may take longer than an ordinary call: it gets up to this, and its timeout never
+// marks the PIM down for the other tools.
+export const PIM_CHECKED_SEARCH_MS = 15_000;
 // get_pricing returns at most 60 variants a call, so a row never has more
 const VARIANTS_PER_ROW = 60;
 
@@ -315,35 +321,70 @@ function ignoredWordsOf(found, q) {
 }
 
 /**
- * get_pricing lines per PIM code, in one call for all products (by PIM code:
- * unique, and never another product's variant SKU). A truncated answer (the
- * PIM returns at most 60 variants) may cut the last product short, so that one
- * and any left out are asked for once more. Products whose pricing never comes
- * back are simply missing from the map.
+ * Products grouped into get_pricing calls of at most `max` variants each (by the search
+ * row's variantCount; unknown counts as 1). A product with more variants than that gets a
+ * call of its own.
+ */
+export function pricingBatchesOf(products, max = PIM_PRICING_MAX_VARIANTS) {
+  const batches = [];
+  let current = [];
+  let size = 0;
+  for (const p of products) {
+    const n = Math.max(1, numOrNull(p.variantCount) || 1);
+    if (current.length && size + n > max) {
+      batches.push(current);
+      current = [];
+      size = 0;
+    }
+    current.push(p);
+    size += n;
+  }
+  if (current.length) batches.push(current);
+  return batches;
+}
+
+/**
+ * get_pricing lines per PIM code (by PIM code: unique, and never another product's variant
+ * SKU). Products go in batches of at most 60 variants (the PIM's cap per call), all at
+ * once, so a product with many sizes is never cut off. Only when a batch comes back
+ * truncated (a variant count was off) are its cut product and the ones after it asked for
+ * once more, each on its own; a single product's truncated answer keeps its first 60
+ * variants. A product with no lines for the option ("black XL") or a failed call is not
+ * retried. Products whose pricing never comes back are simply missing from the map.
  */
 async function priceProducts(products, deadline, option) {
   const linesByCode = new Map();
-  let ask = products.map(p => p.code).filter(Boolean);
-  for (let attempt = 0; attempt < 2 && ask.length; attempt++) {
+  /** Asks for a batch; returns the codes worth asking again (cut off by truncation). */
+  const ask = async (batch) => {
+    const codes = batch.map(p => p.code);
     let pricing;
     try {
-      const args = option ? { skus: ask, option } : { skus: ask };
+      const args = option ? { skus: codes, option } : { skus: codes };
       pricing = await callPimTool('get_pricing', args, { timeoutMs: timeLeft(deadline) });
     } catch {
-      break;
+      return [];
     }
+    const got = new Map();
     const lines = pricing?.lines || [];
     for (const line of lines) {
       const code = line.product?.code;
-      if (!code || !ask.includes(code)) continue;
-      if (!linesByCode.has(code)) linesByCode.set(code, []);
-      linesByCode.get(code).push(line);
+      if (!code || !codes.includes(code)) continue;
+      if (!got.has(code)) got.set(code, []);
+      got.get(code).push(line);
     }
-    if (!pricing?.truncated) break;
-    const cut = lines[lines.length - 1]?.product?.code;
-    if (cut) linesByCode.delete(cut);
-    ask = ask.filter(code => !linesByCode.has(code));
-  }
+    let retry = [];
+    if (pricing?.truncated && codes.length > 1) {
+      const cut = lines[lines.length - 1]?.product?.code;
+      if (cut) got.delete(cut);
+      const from = cut ? codes.indexOf(cut) : codes.length;
+      retry = codes.slice(Math.max(0, from)).filter(code => !got.has(code));
+    }
+    for (const [code, list] of got) linesByCode.set(code, list);
+    return retry;
+  };
+  const withCode = [...new Map(products.filter(p => p.code).map(p => [p.code, p])).values()];
+  const again = (await Promise.all(pricingBatchesOf(withCode).map(ask))).flat();
+  if (again.length) await Promise.all(again.map(code => ask([{ code }])));
   return linesByCode;
 }
 
@@ -356,7 +397,7 @@ function requirePim() {
 }
 
 /** search_products filters, only the ones set. */
-function searchFiltersOf({ categories, color, size, brand, preferB2b } = {}) {
+function searchFiltersOf({ categories, color, size, brand, preferB2b, request } = {}) {
   const out = {};
   const paths = (categories || []).map(c => String(c || '').trim()).filter(Boolean).slice(0, 10);
   if (paths.length) out.categories = paths;
@@ -364,6 +405,8 @@ function searchFiltersOf({ categories, color, size, brand, preferB2b } = {}) {
   if (size && String(size).trim()) out.size = String(size).trim().slice(0, 30);
   if (brand && String(brand).trim()) out.brand = String(brand).trim().slice(0, 100);
   if (preferB2b) out.preferB2b = true;
+  // The PIM checks each match against the rep's request (Jev) and leaves out the misfits
+  if (request && String(request).trim()) out.request = String(request).trim().slice(0, 200);
   return out;
 }
 
@@ -395,11 +438,11 @@ export async function searchPimRanked({ query, sku, limit = 20, deadline, ...fil
   const q = String(query || sku || '').trim();
   const end = deadline || Date.now() + PIM_SEARCH_BUDGET_MS;
   const take = Math.max(5, Math.min(20, Number(limit) || 20));
-  const found = await callPimTool(
-    'search_products',
-    { query: q, limit: take, ...searchFiltersOf(filters) },
-    { timeoutMs: timeLeft(end) },
-  );
+  const args = { query: q, limit: take, ...searchFiltersOf(filters) };
+  const checked = !!args.request;
+  const found = await callPimTool('search_products', args, checked
+    ? { timeoutMs: Math.min(PIM_CHECKED_SEARCH_MS, Math.max(timeLeft(end), end - Date.now())), timeoutMarksDown: false }
+    : { timeoutMs: timeLeft(end) });
   const products = (found?.products || []).filter(Boolean);
   return {
     rows: products.length ? orderedSearchRows(products, q, sku) : [],
@@ -470,23 +513,6 @@ export async function searchPimProducts({ query, sku, productId, limit = 25, pri
     option: pricingOptionOf(filters),
     deadline,
   });
-}
-
-const CATEGORY_CACHE_MS = 10 * 60_000;
-let categoryCache = null;
-
-/** The PIM category tree (path, name, depth, tags, productCount), cached 10 minutes. */
-export async function listPimCategories() {
-  requirePim();
-  if (categoryCache && Date.now() - categoryCache.at < CATEGORY_CACHE_MS) return categoryCache.rows;
-  const data = await callPimTool('list_categories', {});
-  const rows = (data?.categories || []).filter(c => c && typeof c.path === 'string' && c.path);
-  categoryCache = { at: Date.now(), rows };
-  return rows;
-}
-
-export function resetPimCategoryCache() {
-  categoryCache = null;
 }
 
 /** PIM vendors; inactive ones are left out unless includeInactive. */

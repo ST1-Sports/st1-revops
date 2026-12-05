@@ -2,7 +2,7 @@ import { prisma } from '../prisma.js';
 import { hasScope, requireScope } from './auth.js';
 import { cloneJson } from './schema.js';
 import { dealerCostOf, minAcceptableScore, tokenizePriceQuery, vendorRatesFor } from '../priceSearch.js';
-import { parentPathsOf, pickCategories } from '../categoryPick.js';
+import { familyKeyOf, pickVaried } from '../recommendPick.js';
 import {
   pimCardFieldsOf,
   pricePimSearchRows,
@@ -684,13 +684,13 @@ async function searchSt1Knowledge(input, auth) {
   });
 }
 
-// Most options recommend_st1_products returns, and how many it wants before it stops widening.
+// Most options recommend_st1_products returns, and how many products it prices to get them.
 const RECOMMEND_MAX = 5;
-const RECOMMEND_ENOUGH = 3;
-// Time for the category pick, then for the searches and pricing after it.
-const CATEGORY_PICK_MS = 6_000;
-const RECOMMEND_SEARCH_MS = 18_000;
+const RECOMMEND_PRICED = 8;
+// Time for the search (with the PIM's Jev check) and the pricing.
+const RECOMMEND_SEARCH_MS = 20_000;
 // Matches that say the product IS the type asked for (not an accessory that mentions it).
+// Used only when the PIM couldn't check the results against the request (no `fit`).
 const TYPE_MATCHES = new Set(['type', 'category']);
 
 function cleanText(value, max) {
@@ -718,12 +718,12 @@ function recommendOptionOf(row, quantity) {
 }
 
 /**
- * Up to 5 products of a type (TODO_scout-product-recommend.md §4): pick the PIM
- * categories, search inside them (widening to the parents, then the whole catalog, while
- * fewer than 3 products of that type come back), keep only products that ARE the type,
- * price them (for the asked colour / size), leave out-of-stock ones out unless fewer than
- * 2 remain. A colour or brand nothing matches is relaxed and said so, never dropped
- * silently.
+ * Up to 5 products of a type (TODO_scout-product-recommend.md §4, §7): one whole-catalog
+ * search with the rep's request, which the PIM uses to check each match with Jev and drop
+ * the ones that aren't what was asked for (accessories, garments, gear). Then a varied set
+ * (2 per brand, 1 per product family) is priced (for the asked colour / size) and
+ * out-of-stock ones are left out unless fewer than 2 remain. A colour or brand nothing
+ * matches is relaxed and said so, never dropped silently.
  */
 async function recommendSt1Products(input) {
   const productType = cleanText(input.productType, 80);
@@ -738,25 +738,13 @@ async function recommendSt1Products(input) {
   const color = cleanText(input.color, 60) || undefined;
   const size = cleanText(input.size, 30) || undefined;
   const maxUnitPrice = numOrNull(input.maxUnitPrice);
+  // What the PIM checks each match against: the rep's words, else the parts given. A
+  // relaxed search drops the relaxed words too, or the check would reject what it allows.
+  const userRequest = cleanText(input.request, 200);
+  const requestFor = (filters) => (!filters.relaxed && userRequest)
+    || [filters.color, filters.brand, productType].filter(Boolean).join(' ');
   const limitations = [];
-
-  // The category pick (category list + at most one small model call) gets its own limit
-  const picked = await Promise.race([
-    pickCategories(productType).catch(() => null),
-    new Promise(resolve => setTimeout(() => resolve(null), CATEGORY_PICK_MS)),
-  ]) || { paths: [], via: 'none' };
   const deadline = Date.now() + RECOMMEND_SEARCH_MS;
-  const scopes = [];
-  const addScope = (paths) => {
-    const key = [...paths].sort().join('|');
-    if (!scopes.some(s => s.key === key)) scopes.push({ key, paths });
-  };
-  if (picked.paths.length) {
-    addScope(picked.paths);
-    const parents = parentPathsOf(picked.paths);
-    if (parents.length) addScope(parents);
-  }
-  addScope([]);
 
   // Filters to try, strictest first: drop the colour, then the brand, then both, only
   // when nothing matched with them
@@ -766,61 +754,53 @@ async function recommendSt1Products(input) {
   if (color && brand) filterSets.push({ size, relaxed: 'both' });
 
   let found = [];
-  let usedScope = null;
   let usedFilters = filterSets[0];
   let ignored = [];
-  let searchFailed = false;
+  let checked = false;
   for (const filters of filterSets) {
+    let result;
+    try {
+      result = await searchPimRanked({
+        query: productType,
+        brand: filters.brand,
+        color: filters.color,
+        size: filters.size,
+        preferB2b: true,
+        request: requestFor(filters),
+        limit: 20,
+        deadline,
+      });
+    } catch (err) {
+      // Stop: a looser search after a failed strict one would claim the colour / brand
+      // had nothing, which was never checked
+      console.warn('[recommend] search failed', err?.code || err?.message);
+      return notFound('recommend_st1_products', input, [source(PIM_SOURCE)], [
+        'The ST1 PIM did not answer the search; try again in a moment.',
+      ]);
+    }
+    ignored = result.ignored;
+    // Checked by the PIM (rows carry fit): every row it kept is what was asked for.
+    // Unchecked (Jev down / an older PIM): fall back to the name match.
+    const isChecked = p => typeof p.fit === 'number';
     const byCode = new Map();
-    let widest = null;
-    for (const scope of scopes) {
-      let result;
-      try {
-        result = await searchPimRanked({
-          query: productType,
-          categories: scope.paths,
-          brand: filters.brand,
-          color: filters.color,
-          size: filters.size,
-          preferB2b: true,
-          limit: 20,
-          deadline,
-        });
-      } catch (err) {
-        // Stop everything: a looser search after a failed strict one would claim the
-        // colour / brand had nothing, which was never checked
-        searchFailed = true;
-        console.warn('[recommend] search failed', err?.code || err?.message);
-        break;
-      }
-      ignored = result.ignored;
-      const before = byCode.size;
-      for (const row of result.rows) {
-        const typed = !row.p.match || TYPE_MATCHES.has(row.p.match);
-        if (typed && row.p.code && !byCode.has(row.p.code)) byCode.set(row.p.code, row);
-      }
-      if (byCode.size > before) widest = scope;
-      if (byCode.size >= RECOMMEND_ENOUGH) break;
+    for (const row of result.rows) {
+      const { p } = row;
+      if (!p.code || byCode.has(p.code)) continue;
+      if (isChecked(p) || !p.match || TYPE_MATCHES.has(p.match)) byCode.set(p.code, row);
     }
     if (byCode.size) {
       found = [...byCode.values()];
       usedFilters = filters;
-      usedScope = widest;
+      checked = result.rows.some(({ p }) => isChecked(p));
       break;
     }
-    if (searchFailed) break;
   }
-  if (searchFailed && !found.length) {
-    return notFound('recommend_st1_products', input, [source(PIM_SOURCE)], [
-      'The ST1 PIM did not answer the search; try again in a moment.',
-    ]);
-  }
-  if (searchFailed) limitations.push('The ST1 PIM stopped answering part way: there may be more options.');
   if (!found.length) {
     return notFound('recommend_st1_products', input, [source(PIM_SOURCE)], [
       `No ${productType} found in the ST1 PIM${brand ? ` from ${brand}` : ''}${color ? ` in ${color}` : ''}. Try another word for it, or ask for a named product.`,
     ]);
   }
+  if (!checked) limitations.push('The results could not be checked against the request: some may not be exactly what was asked for.');
   if (usedFilters.relaxed === 'color') {
     limitations.push(`No ${productType}${brand ? ` from ${brand}` : ''} comes in ${color}: these are the closest, in other colours.`);
   } else if (usedFilters.relaxed === 'brand') {
@@ -829,7 +809,17 @@ async function recommendSt1Products(input) {
     limitations.push(`No ${brand} ${productType}, and none in ${color}: these are other ${productType} options.`);
   }
 
-  let rows = await pricePimSearchRows(found.slice(0, 8), {
+  // A varied set to price: 2 per brand, 1 per product family (search rows are { p, score })
+  const toPrice = pickVaried(found, {
+    count: RECOMMEND_PRICED,
+    // Same-family duplicates only to reach the options shown, never to fill the priced 8
+    fillAnyUpTo: RECOMMEND_MAX,
+    perBrand: 2,
+    brandOf: r => r.p.brand,
+    familyOf: r => familyKeyOf(r.p.name, r.p.brand),
+  });
+
+  let rows = await pricePimSearchRows(toPrice, {
     ignored,
     option: pricingOptionOf(usedFilters),
     deadline,
@@ -859,8 +849,7 @@ async function recommendSt1Products(input) {
     result: {
       productType,
       quantity,
-      categories: usedScope?.paths || [],
-      categoriesVia: usedScope?.paths?.length ? picked.via : 'none',
+      checked,
       filters: { brand: usedFilters.brand || null, color: usedFilters.color || null, size: usedFilters.size || null },
       options,
     },
@@ -918,7 +907,8 @@ export const AI_TOOLS = [
       required: ['productType'],
       properties: {
         productType: { type: 'string', minLength: 2, maxLength: 80, description: 'The kind of product, singular, without quantity, brand or colour: "basketball", "t-shirt", "batting helmet".' },
-        quantity: { type: 'integer', minimum: 1, maximum: 100000, description: 'How many they need, if they said.' },
+        request: { type: 'string', minLength: 2, maxLength: 200, description: "The user's request in their own words, e.g. \"I need 20 basketballs, any recommendation?\". Each product found is checked against it." },
+        quantity: { type: 'integer', minimum: 1, maximum: 100000, description: 'How many they need, only if they said a number in this message (never from memory or an earlier question).' },
         brand: { type: 'string', minLength: 2, maxLength: 100, description: 'Brand, if they named one ("Nike").' },
         color: { type: 'string', minLength: 2, maxLength: 60, description: 'Colour, if they named one ("black").' },
         size: { type: 'string', minLength: 1, maxLength: 30, description: 'Size, if they named one ("XL", "29.5").' },
