@@ -25,7 +25,8 @@ export const PIM_SOURCE = 'ST1 PIM';
 export const PIM_SEARCH_BUDGET_MS = 12_000;
 // Products priced per search: each is one get_pricing call, run in parallel.
 const PRICED_PER_SEARCH = 8;
-const VARIANTS_PER_ROW = 20;
+// get_pricing returns at most 60 variants a call, so a row never has more
+const VARIANTS_PER_ROW = 60;
 
 /**
  * Product ids passed in by tools are PIM codes ("PIM-03326"), base SKUs or
@@ -72,6 +73,23 @@ function uniq(list) {
   return [...new Set(list.filter(Boolean))];
 }
 
+function rangeOfNums(values) {
+  const set = values.filter(v => v != null && Number.isFinite(v));
+  if (!set.length) return null;
+  return { min: Math.min(...set), max: Math.max(...set) };
+}
+
+/** Margin % of each variant: its own B2B price against its own cost (never mixed). */
+function gmPctOf(price, cost) {
+  if (price == null || cost == null || !(price > 0)) return null;
+  return Math.round(((price - cost) / price) * 1000) / 10;
+}
+
+/** "Black · XL" from a variant's options. */
+export function optionLabelOf(options) {
+  return Object.values(options || {}).filter(Boolean).join(' · ');
+}
+
 /**
  * One price-item row for a product from its search result and its get_pricing
  * lines. Cost and price come from one variant: the cheapest one with a B2B
@@ -105,6 +123,22 @@ export function mapPimProduct(product, lines = []) {
     priceRange: range,
     // Sizes / colors at different B2B prices: one price can't be quoted for all of them
     priceVaries: !!range && range.min !== range.max,
+    // Ranges over the variants in play (all active ones, or those a colour / size filter
+    // kept): one value when they're all the same. GM is per variant, never min price vs max cost.
+    costRange: rangeOfNums(lines.map(l => numOrNull(l.cost?.landed))),
+    mapRange: rangeOfNums(lines.map(l => numOrNull(l.reference?.map))),
+    gmRange: rangeOfNums(lines.map(l => gmPctOf(numOrNull(l.price?.each), numOrNull(l.cost?.landed)))),
+    stockCounts: lines.length
+      ? { inStock: lines.filter(l => l.stock === 'in_stock').length, total: lines.length }
+      : null,
+    // Priced for one variant only (a variant SKU, or a filter left one): exact values
+    exactVariant: lines.length === 1,
+    // All active variants the PIM has (rows list at most 60)
+    variantCount: numOrNull(head.variantCount) ?? (lines.length || null),
+    variantLabel: lines.length === 1 ? optionLabelOf(lines[0].options) : null,
+    tier: head.tier || null,
+    categoryPath: head.categoryPath || null,
+    b2bEnabled: head.b2bEnabled ?? null,
     priceSource: rep?.price?.source || (range ? 'b2b' : 'none'),
     teamStorePrice: numOrNull(rep?.reference?.teamStore),
     gmFloorPct: null,
@@ -116,7 +150,9 @@ export function mapPimProduct(product, lines = []) {
     archived: head.archived || null,
     notes: uniq([...(head.notes || []), ...lines.flatMap(l => l.notes || [])]),
     url: head.url || null,
-    imageUrl: head.image || head.images?.[0] || null,
+    imageUrl: head.image || head.images?.[0] || lines.find(l => l.product?.image)?.product?.image || null,
+    // The cost-source item's page on the vendor's site, when the PIM has one
+    vendorUrl: rep?.cost?.vendorUrl || null,
     description: null,
     supplier: {
       id: null,
@@ -130,9 +166,51 @@ export function mapPimProduct(product, lines = []) {
       options: l.options || {},
       price: numOrNull(l.price?.each),
       cost: numOrNull(l.cost?.landed),
+      map: numOrNull(l.reference?.map),
+      gmPct: gmPctOf(numOrNull(l.price?.each), numOrNull(l.cost?.landed)),
       stock: l.stock || null,
     })),
     updatedAt: null,
+  };
+}
+
+/**
+ * What the Scout product tile shows for a PIM row (TODO_scout-product-recommend.md §4a):
+ * links, image, tier, status, stock, ranges over the variants in play and every vendor's
+ * cost with its link. Cost is in here: only for pricing:read tools.
+ */
+export function pimCardFieldsOf(row) {
+  if (!row) return {};
+  const vendors = [];
+  if (row.cost != null) {
+    vendors.push({ name: row.supplier?.name || PIM_SOURCE, cost: row.cost, url: row.vendorUrl || null, preferred: row.costPreferred !== false });
+  }
+  for (const other of row.otherVendorCosts || []) {
+    const cost = numOrNull(other.landed);
+    if (other.discontinued || cost == null) continue;
+    vendors.push({ name: other.vendor, cost, url: other.vendorUrl || null, preferred: false });
+  }
+  const cheapest = vendors.reduce((best, v, i) => (best < 0 || v.cost < vendors[best].cost ? i : best), -1);
+  return {
+    pimCode: row.pimCode || null,
+    imageUrl: row.imageUrl || null,
+    url: row.url || null,
+    vendorUrl: row.vendorUrl || null,
+    tier: row.tier || null,
+    approvalStatus: row.approvalStatus || null,
+    stockStatus: row.stockStatus || null,
+    stockCounts: row.stockCounts || null,
+    priceRange: row.priceRange || null,
+    priceVaries: !!row.priceVaries,
+    costRange: row.costRange || null,
+    mapRange: row.mapRange || null,
+    gmRange: row.gmRange || null,
+    exactVariant: !!row.exactVariant,
+    variantLabel: row.variantLabel || null,
+    variantCount: row.variantCount ?? null,
+    variants: row.variants || [],
+    notes: row.notes || [],
+    vendors: vendors.map((v, i) => ({ ...v, cheapest: vendors.length > 1 && i === cheapest })),
   };
 }
 
@@ -243,13 +321,14 @@ function ignoredWordsOf(found, q) {
  * and any left out are asked for once more. Products whose pricing never comes
  * back are simply missing from the map.
  */
-async function priceProducts(products, deadline) {
+async function priceProducts(products, deadline, option) {
   const linesByCode = new Map();
   let ask = products.map(p => p.code).filter(Boolean);
   for (let attempt = 0; attempt < 2 && ask.length; attempt++) {
     let pricing;
     try {
-      pricing = await callPimTool('get_pricing', { skus: ask }, { timeoutMs: timeLeft(deadline) });
+      const args = option ? { skus: ask, option } : { skus: ask };
+      pricing = await callPimTool('get_pricing', args, { timeoutMs: timeLeft(deadline) });
     } catch {
       break;
     }
@@ -268,22 +347,99 @@ async function priceProducts(products, deadline) {
   return linesByCode;
 }
 
-/**
- * Search the PIM and return price-item-shaped rows (cost / ourPrice / MAP /
- * stock / supplier / variants). A SKU or PIM code is looked up directly; text
- * is searched, ranked, and the best PRICED_PER_SEARCH products are priced in
- * one call and returned (a product whose pricing fails is left out, so no row
- * goes without its cost). Search rows carry `matchScore` and `pimIgnoredWords`
- * so callers can tell a weak match. `priced: false` (catalog cards) prices
- * nothing. Throws when the PIM is unconfigured or unreachable; returns [] when
- * it answered but had nothing.
- */
-export async function searchPimProducts({ query, sku, productId, limit = 25, priced = true } = {}) {
+function requirePim() {
   if (!isPimConfigured()) {
     const err = new Error('ST1 PIM is not configured (PIM_MCP_URL / PIM_MCP_KEY).');
     err.code = 'pim_not_configured';
     throw err;
   }
+}
+
+/** search_products filters, only the ones set. */
+function searchFiltersOf({ categories, color, size, brand, preferB2b } = {}) {
+  const out = {};
+  const paths = (categories || []).map(c => String(c || '').trim()).filter(Boolean).slice(0, 10);
+  if (paths.length) out.categories = paths;
+  if (color && String(color).trim()) out.color = String(color).trim().slice(0, 60);
+  if (size && String(size).trim()) out.size = String(size).trim().slice(0, 30);
+  if (brand && String(brand).trim()) out.brand = String(brand).trim().slice(0, 100);
+  if (preferB2b) out.preferB2b = true;
+  return out;
+}
+
+/** The get_pricing option filter for a colour / size: "black XL". */
+export function pricingOptionOf({ color, size } = {}) {
+  const words = [color, size].map(v => String(v || '').trim()).filter(Boolean);
+  return words.length ? words.join(' ').slice(0, 100) : undefined;
+}
+
+/**
+ * Search rows best match first, with a score. The PIM ranks by relevance (rows carry
+ * `match` / `score`): its order is kept, and a "partial" match (the word only inside a
+ * longer word or a code) scores 0 so callers can tell a weak match. An older PIM without
+ * ranking: ranked here by shared words.
+ */
+function orderedSearchRows(products, q, sku) {
+  if (products.some(p => p && p.match !== undefined)) {
+    return products.map(p => ({ p, score: !p.match || p.match === 'partial' ? 0 : (numOrNull(p.score) ?? 1) }));
+  }
+  return rankSearchRows(products, q, sku);
+}
+
+/**
+ * One search_products call, ranked: { rows: [{ p, score }], ignored, total }. Rows are the
+ * PIM's raw search results; price them with pricePimSearchRows.
+ */
+export async function searchPimRanked({ query, sku, limit = 20, deadline, ...filters } = {}) {
+  requirePim();
+  const q = String(query || sku || '').trim();
+  const end = deadline || Date.now() + PIM_SEARCH_BUDGET_MS;
+  const take = Math.max(5, Math.min(20, Number(limit) || 20));
+  const found = await callPimTool(
+    'search_products',
+    { query: q, limit: take, ...searchFiltersOf(filters) },
+    { timeoutMs: timeLeft(end) },
+  );
+  const products = (found?.products || []).filter(Boolean);
+  return {
+    rows: products.length ? orderedSearchRows(products, q, sku) : [],
+    ignored: ignoredWordsOf(found, q),
+    total: numOrNull(found?.total) ?? products.length,
+  };
+}
+
+/**
+ * Prices ranked search rows in one batched call (by PIM code) and maps them; a product
+ * whose pricing never comes back is left out, so no row goes without its cost. `option`
+ * limits pricing to the variants with that colour / size.
+ */
+export async function pricePimSearchRows(rows, { ignored = [], option, deadline } = {}) {
+  const end = deadline || Date.now() + PIM_SEARCH_BUDGET_MS;
+  const linesByCode = await priceProducts(rows.map(({ p }) => p), end, option);
+  return rows
+    .filter(({ p }) => linesByCode.has(p.code))
+    .map(({ p, score }) => tagSearchRow(mapPimProduct(p, linesByCode.get(p.code)), p, score, ignored))
+    .filter(Boolean);
+}
+
+function tagSearchRow(row, p, score, ignored) {
+  return row && Object.assign(row, { matchScore: score, pimMatch: p.match || null, pimIgnoredWords: ignored });
+}
+
+/**
+ * Search the PIM and return price-item-shaped rows (cost / ourPrice / MAP /
+ * stock / supplier / variants). A SKU or PIM code is looked up directly; text
+ * is searched, ranked, and the best PRICED_PER_SEARCH products are priced in
+ * one call and returned (a product whose pricing fails is left out, so no row
+ * goes without its cost). Search rows carry `matchScore`, `pimMatch` and
+ * `pimIgnoredWords` so callers can tell a weak match. `priced: false` (catalog
+ * cards) prices nothing. Optional filters (categories, color, size, brand,
+ * preferB2b) go to the PIM's search; a colour / size also narrows pricing.
+ * Throws when the PIM is unconfigured or unreachable; returns [] when it
+ * answered but had nothing.
+ */
+export async function searchPimProducts({ query, sku, productId, limit = 25, priced = true, ...filters } = {}) {
+  requirePim();
   const q = String(query || sku || '').trim();
   const deadline = Date.now() + PIM_SEARCH_BUDGET_MS;
 
@@ -306,31 +462,36 @@ export async function searchPimProducts({ query, sku, productId, limit = 25, pri
   }
   if (q.length < 2) return [];
 
-  const take = Math.max(5, Math.min(20, Number(limit) || 20));
-  const found = await callPimTool('search_products', { query: q, limit: take }, { timeoutMs: timeLeft(deadline) });
-  const products = found?.products || [];
-  if (!products.length) return [];
+  const { rows: ranked, ignored } = await searchPimRanked({ query: q, sku, limit, deadline, ...filters });
+  if (!ranked.length) return [];
+  if (!priced) return ranked.map(({ p, score }) => tagSearchRow(mapPimProduct(p, []), p, score, ignored)).filter(Boolean);
+  return pricePimSearchRows(ranked.slice(0, PRICED_PER_SEARCH), {
+    ignored,
+    option: pricingOptionOf(filters),
+    deadline,
+  });
+}
 
-  const ignored = ignoredWordsOf(found, q);
-  const tag = (row, score) => row && Object.assign(row, { matchScore: score, pimIgnoredWords: ignored });
-  const ranked = rankSearchRows(products, q, sku);
-  if (!priced) return ranked.map(({ p, score }) => tag(mapPimProduct(p, []), score)).filter(Boolean);
+const CATEGORY_CACHE_MS = 10 * 60_000;
+let categoryCache = null;
 
-  const top = ranked.slice(0, PRICED_PER_SEARCH);
-  const linesByCode = await priceProducts(top.map(({ p }) => p), deadline);
-  return top
-    .filter(({ p }) => linesByCode.has(p.code))
-    .map(({ p, score }) => tag(mapPimProduct(p, linesByCode.get(p.code)), score))
-    .filter(Boolean);
+/** The PIM category tree (path, name, depth, tags, productCount), cached 10 minutes. */
+export async function listPimCategories() {
+  requirePim();
+  if (categoryCache && Date.now() - categoryCache.at < CATEGORY_CACHE_MS) return categoryCache.rows;
+  const data = await callPimTool('list_categories', {});
+  const rows = (data?.categories || []).filter(c => c && typeof c.path === 'string' && c.path);
+  categoryCache = { at: Date.now(), rows };
+  return rows;
+}
+
+export function resetPimCategoryCache() {
+  categoryCache = null;
 }
 
 /** PIM vendors; inactive ones are left out unless includeInactive. */
 export async function listPimSuppliers({ query = '', limit = 40, includeInactive = false } = {}) {
-  if (!isPimConfigured()) {
-    const err = new Error('ST1 PIM is not configured (PIM_MCP_URL / PIM_MCP_KEY).');
-    err.code = 'pim_not_configured';
-    throw err;
-  }
+  requirePim();
   const q = String(query || '').trim();
   const data = await callPimTool('list_vendors', q ? { query: q } : {});
   const rows = (data?.vendors || [])

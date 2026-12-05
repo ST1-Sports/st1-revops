@@ -2759,20 +2759,9 @@ style={{position:"absolute",top:5,right:5,width:20,height:20,border:"none",backg
 <span style={{whiteSpace:"pre-wrap",overflowWrap:"anywhere"}}>{chatText(m.content)||m.raw||" "}</span>
 </div>
 )}
-{m.role==="assistant"&&(m.actions||[]).some(a=>a.type==="edgar_quote"||a.type==="st1_price")&&(
-<div style={{display:"flex",flexDirection:"column",gap:8,maxWidth:"88%",width:"88%",marginBottom:8}}>
-{(m.actions||[]).map((a,ai)=>{
-const key=`${msgIdx}_${ai}`;
-const approved=approvedQuotes[key];
-const draft=quoteEmailDrafts[key];
-const card=a.type==="edgar_quote"?<EdgarQuoteCard B={B} action={a} contacts={s.contacts} creating={sendingQuote===key} onCreate={fields=>createEdgarQuoteInZoho(a,key,fields)}/>
-:a.type==="st1_price"?<ScoutPriceCard B={B} action={a} contacts={s.contacts} creating={sendingQuote===key} onQuote={fields=>createPriceQuoteInZoho(a,key,fields)}/>
-:null;
-if(!card)return null;
-return(
-<div key={ai} style={{display:"flex",flexDirection:"column",gap:0}}>
-{card}
-{approved&&(
+{m.role==="assistant"&&(m.actions||[]).some(a=>a.type==="edgar_quote"||a.type==="st1_price")&&(()=>{
+const entries=(m.actions||[]).map((a,ai)=>({a,key:`${msgIdx}_${ai}`})).filter(e=>e.a.type==="edgar_quote"||e.a.type==="st1_price");
+const panelFor=key=>{const approved=approvedQuotes[key];const draft=quoteEmailDrafts[key];if(!approved)return null;return(
 <div style={{padding:"10px 12px",background:B.surface,border:`1px solid ${B.border}`,borderTop:"none",borderRadius:"0 0 10px 10px"}}>
 <div style={{fontFamily:"'Lexend',sans-serif",fontSize:12,color:B.text,marginBottom:8,lineHeight:1.5}}>
 Edgar made a PDF ({approved.quoteNumber}). Send it to the customer — this deal is in your open pipeline.
@@ -2793,12 +2782,26 @@ Edgar made a PDF ({approved.quoteNumber}). Send it to the customer — this deal
 </div>
 )}
 </div>
+);};
+const quotes=entries.filter(e=>e.a.type==="edgar_quote");
+const tiles=entries.filter(e=>e.a.type==="st1_price");
+return(
+<div style={{display:"flex",flexDirection:"column",gap:8,maxWidth:"88%",width:"88%",marginBottom:8}}>
+{quotes.map(({a,key})=>(
+<div key={key} style={{display:"flex",flexDirection:"column",gap:0}}>
+<EdgarQuoteCard B={B} action={a} contacts={s.contacts} creating={sendingQuote===key} onCreate={fields=>createEdgarQuoteInZoho(a,key,fields)}/>
+{panelFor(key)}
+</div>
+))}
+{tiles.length>0&&(
+<div style={{display:"grid",gridTemplateColumns:"repeat(auto-fill,minmax(220px,1fr))",gap:8,alignItems:"start"}}>
+{tiles.map(({a,key})=>{const panel=panelFor(key);return(
+<ScoutPriceCard key={key} B={B} action={a} contacts={s.contacts} creating={sendingQuote===key} wide={!!panel} footer={panel} onQuote={(fields,act)=>createPriceQuoteInZoho(act||a,key,fields)}/>
+);})}
+</div>
 )}
 </div>
-);
-})}
-</div>
-)}
+);})()}
 {m.role==="assistant"&&(()=>{const body=assistantBubbleText(chatText(m.content),m.actions);if(!body)return null;return(
 <div style={{maxWidth:"88%",minWidth:0,padding:"10px 14px",borderRadius:8,fontFamily:"'Lexend',sans-serif",fontSize:13,lineHeight:1.55,background:B.surface,color:B.text,border:`1px solid ${B.border}`,overflowWrap:"anywhere",wordBreak:"break-word"}}>
 <ChatProse text={body} color={B.text}/>

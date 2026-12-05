@@ -8,8 +8,11 @@ import {
 } from './pimMcp.mock.js';
 import { resetPimMcpCircuit } from './pimMcp.js';
 import {
+  listPimCategories,
   listPimSuppliers,
   mapPimProduct,
+  pimCardFieldsOf,
+  resetPimCategoryCache,
   mapPimSupplier,
   mapPimToCatalogProduct,
   searchPimProducts,
@@ -256,5 +259,64 @@ describe('searchPimProducts / listPimSuppliers over the PIM MCP', () => {
     const vendors = await listPimSuppliers({ query: 'spal' });
     assert.deepEqual(vendors.map(v => v.name), ['Spalding']);
     assert.deepEqual(mock.state.requests[0].args, { query: 'spal' });
+  });
+  it("keeps the PIM's relevance order and scores a partial match 0", async () => {
+    const pads = pimProduct({ code: 'PIM-00004', sku: 'P-1', name: 'A Basketball Knee Pads', b2b: 10, cost: 8 });
+    const catalog = pimCatalog([EXCEL, pads]);
+    mock.state.handler = (tool, args) => (tool === 'search_products'
+      ? { total: 2, shown: 2, products: [{ ...EXCEL.search, match: 'type', score: 48 }, { ...pads.search, match: 'partial', score: 3 }] }
+      : catalog(tool, args));
+    const rows = await searchPimProducts({ query: 'basketball', categories: ['/basketball'], color: 'black', preferB2b: true });
+    assert.deepEqual(rows.map(r => r.sku), ['AC-768191', 'P-1']);
+    assert.equal(rows[0].matchScore, 48);
+    assert.equal(rows[0].pimMatch, 'type');
+    assert.equal(rows[1].matchScore, 0);
+    const search = mock.state.requests[0].args;
+    assert.deepEqual(search.categories, ['/basketball']);
+    assert.equal(search.color, 'black');
+    assert.equal(search.preferB2b, true);
+    assert.equal(mock.state.requests[1].args.option, 'black');
+  });
+
+  it('caches the category tree', async () => {
+    resetPimCategoryCache();
+    mock.state.handler = () => ({ categories: [{ path: '/basketball', name: 'Basketball', depth: 0, productCount: 3 }, { name: 'no path' }] });
+    assert.equal((await listPimCategories()).length, 1);
+    await listPimCategories();
+    assert.equal(mock.state.requests.filter(r => r.tool === 'list_categories').length, 1);
+    resetPimCategoryCache();
+  });
+});
+
+describe('product tile fields', () => {
+  it('ranges cost, MAP and per-variant GM over the variants, and counts stock', () => {
+    const p = pimProduct({ code: 'PIM-1', sku: 'S', name: 'Shoe', b2b: 50, cost: 30, map: 45, sizes: ['9', '10'] });
+    p.lines[1] = { ...p.lines[1], price: { each: 60, source: 'b2b_variant' }, cost: { ...p.lines[1].cost, landed: 33 }, stock: 'in_stock' };
+    const row = mapPimProduct(p.search, p.lines);
+    assert.deepEqual(row.costRange, { min: 30, max: 33 });
+    assert.deepEqual(row.mapRange, { min: 45, max: 45 });
+    // 50 vs 30 → 40%; 60 vs 33 → 45%: each variant against its own cost
+    assert.deepEqual(row.gmRange, { min: 40, max: 45 });
+    assert.deepEqual(row.stockCounts, { inStock: 1, total: 2 });
+    assert.equal(row.exactVariant, false);
+    const one = mapPimProduct(p.search, [p.lines[0]]);
+    assert.equal(one.exactVariant, true);
+    assert.equal(one.variantLabel, '9');
+  });
+
+  it('lists every vendor with its link, preferred and cheapest marked', () => {
+    const p = pimProduct({
+      code: 'PIM-2', sku: 'X', name: 'Ball', b2b: 20, cost: 12,
+      otherVendorCosts: [{ vendor: 'BSN', vendorSku: 'b', landed: 11, vendorUrl: 'https://bsn/x' }, { vendor: 'Old', landed: 5, discontinued: true }],
+    });
+    p.lines[0].cost.vendorUrl = 'https://spalding/x';
+    p.search.image = 'https://cdn/ball.jpg';
+    const fields = pimCardFieldsOf(mapPimProduct(p.search, p.lines));
+    assert.equal(fields.imageUrl, 'https://cdn/ball.jpg');
+    assert.equal(fields.vendorUrl, 'https://spalding/x');
+    assert.deepEqual(fields.vendors, [
+      { name: 'Spalding', cost: 12, url: 'https://spalding/x', preferred: true, cheapest: false },
+      { name: 'BSN', cost: 11, url: 'https://bsn/x', preferred: false, cheapest: true },
+    ]);
   });
 });
