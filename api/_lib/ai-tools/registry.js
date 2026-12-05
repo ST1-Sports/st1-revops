@@ -2,6 +2,13 @@ import { prisma } from '../prisma.js';
 import { hasScope, requireScope } from './auth.js';
 import { cloneJson } from './schema.js';
 import { dealerCostOf, minAcceptableScore, tokenizePriceQuery, vendorRatesFor } from '../priceSearch.js';
+import { parentPathsOf, pickCategories } from '../categoryPick.js';
+import {
+  pimCardFieldsOf,
+  pricePimSearchRows,
+  pricingOptionOf,
+  searchPimRanked,
+} from '../st1Pim.js';
 import {
   AI_TOOL_SAFETY_POLICY,
   CUSTOMER_POLICY,
@@ -189,6 +196,7 @@ async function getSt1Pricing(input) {
           notes: primaryList.notes || [],
           url: primaryList.url || null,
           variants: primaryList.variants || [],
+          ...pimCardFieldsOf(primaryList),
         } : {}),
         matches: listItems.map(it => ({
           name: it.name,
@@ -676,6 +684,191 @@ async function searchSt1Knowledge(input, auth) {
   });
 }
 
+// Most options recommend_st1_products returns, and how many it wants before it stops widening.
+const RECOMMEND_MAX = 5;
+const RECOMMEND_ENOUGH = 3;
+// Time for the category pick, then for the searches and pricing after it.
+const CATEGORY_PICK_MS = 6_000;
+const RECOMMEND_SEARCH_MS = 18_000;
+// Matches that say the product IS the type asked for (not an accessory that mentions it).
+const TYPE_MATCHES = new Set(['type', 'category']);
+
+function cleanText(value, max) {
+  const text = String(value ?? '').replace(/\s+/g, ' ').trim();
+  return text ? text.slice(0, max) : '';
+}
+
+/** One recommended option: the tile's fields plus the totals for the quantity. */
+function recommendOptionOf(row, quantity) {
+  const range = row.priceRange || null;
+  const total = (v) => (quantity && v != null ? Math.round(v * quantity * 100) / 100 : null);
+  return {
+    name: row.name,
+    sku: row.sku || null,
+    brand: row.brand || null,
+    supplier: row.supplier?.name || null,
+    category: row.category || null,
+    cost: numOrNull(row.cost),
+    b2bPrice: numOrNull(row.ourPrice),
+    totalRange: quantity && range ? { min: total(range.min), max: total(range.max) } : null,
+    belowCost: !!row.belowCost,
+    match: row.pimMatch || null,
+    ...pimCardFieldsOf(row),
+  };
+}
+
+/**
+ * Up to 5 products of a type (TODO_scout-product-recommend.md §4): pick the PIM
+ * categories, search inside them (widening to the parents, then the whole catalog, while
+ * fewer than 3 products of that type come back), keep only products that ARE the type,
+ * price them (for the asked colour / size), leave out-of-stock ones out unless fewer than
+ * 2 remain. A colour or brand nothing matches is relaxed and said so, never dropped
+ * silently.
+ */
+async function recommendSt1Products(input) {
+  const productType = cleanText(input.productType, 80);
+  if (productType.length < 2) {
+    return notFound('recommend_st1_products', input, [], ['Need a product type, e.g. "basketball".']);
+  }
+  if (!isPimConfigured()) {
+    return notFound('recommend_st1_products', input, [], ['The ST1 PIM is not connected: use get_st1_pricing with a product name.']);
+  }
+  const quantity = Number.isInteger(input.quantity) && input.quantity > 0 ? input.quantity : null;
+  const brand = cleanText(input.brand, 100) || undefined;
+  const color = cleanText(input.color, 60) || undefined;
+  const size = cleanText(input.size, 30) || undefined;
+  const maxUnitPrice = numOrNull(input.maxUnitPrice);
+  const limitations = [];
+
+  // The category pick (category list + at most one small model call) gets its own limit
+  const picked = await Promise.race([
+    pickCategories(productType).catch(() => null),
+    new Promise(resolve => setTimeout(() => resolve(null), CATEGORY_PICK_MS)),
+  ]) || { paths: [], via: 'none' };
+  const deadline = Date.now() + RECOMMEND_SEARCH_MS;
+  const scopes = [];
+  const addScope = (paths) => {
+    const key = [...paths].sort().join('|');
+    if (!scopes.some(s => s.key === key)) scopes.push({ key, paths });
+  };
+  if (picked.paths.length) {
+    addScope(picked.paths);
+    const parents = parentPathsOf(picked.paths);
+    if (parents.length) addScope(parents);
+  }
+  addScope([]);
+
+  // Filters to try, strictest first: drop the colour, then the brand, then both, only
+  // when nothing matched with them
+  const filterSets = [{ brand, color, size }];
+  if (color) filterSets.push({ brand, size, relaxed: 'color' });
+  if (brand) filterSets.push({ color, size, relaxed: 'brand' });
+  if (color && brand) filterSets.push({ size, relaxed: 'both' });
+
+  let found = [];
+  let usedScope = null;
+  let usedFilters = filterSets[0];
+  let ignored = [];
+  let searchFailed = false;
+  for (const filters of filterSets) {
+    const byCode = new Map();
+    let widest = null;
+    for (const scope of scopes) {
+      let result;
+      try {
+        result = await searchPimRanked({
+          query: productType,
+          categories: scope.paths,
+          brand: filters.brand,
+          color: filters.color,
+          size: filters.size,
+          preferB2b: true,
+          limit: 20,
+          deadline,
+        });
+      } catch (err) {
+        // Stop everything: a looser search after a failed strict one would claim the
+        // colour / brand had nothing, which was never checked
+        searchFailed = true;
+        console.warn('[recommend] search failed', err?.code || err?.message);
+        break;
+      }
+      ignored = result.ignored;
+      const before = byCode.size;
+      for (const row of result.rows) {
+        const typed = !row.p.match || TYPE_MATCHES.has(row.p.match);
+        if (typed && row.p.code && !byCode.has(row.p.code)) byCode.set(row.p.code, row);
+      }
+      if (byCode.size > before) widest = scope;
+      if (byCode.size >= RECOMMEND_ENOUGH) break;
+    }
+    if (byCode.size) {
+      found = [...byCode.values()];
+      usedFilters = filters;
+      usedScope = widest;
+      break;
+    }
+    if (searchFailed) break;
+  }
+  if (searchFailed && !found.length) {
+    return notFound('recommend_st1_products', input, [source(PIM_SOURCE)], [
+      'The ST1 PIM did not answer the search; try again in a moment.',
+    ]);
+  }
+  if (searchFailed) limitations.push('The ST1 PIM stopped answering part way: there may be more options.');
+  if (!found.length) {
+    return notFound('recommend_st1_products', input, [source(PIM_SOURCE)], [
+      `No ${productType} found in the ST1 PIM${brand ? ` from ${brand}` : ''}${color ? ` in ${color}` : ''}. Try another word for it, or ask for a named product.`,
+    ]);
+  }
+  if (usedFilters.relaxed === 'color') {
+    limitations.push(`No ${productType}${brand ? ` from ${brand}` : ''} comes in ${color}: these are the closest, in other colours.`);
+  } else if (usedFilters.relaxed === 'brand') {
+    limitations.push(`No ${brand} ${productType}${color ? ` in ${color}` : ''}: these are from other brands.`);
+  } else if (usedFilters.relaxed === 'both') {
+    limitations.push(`No ${brand} ${productType}, and none in ${color}: these are other ${productType} options.`);
+  }
+
+  let rows = await pricePimSearchRows(found.slice(0, 8), {
+    ignored,
+    option: pricingOptionOf(usedFilters),
+    deadline,
+  }).catch(() => []);
+  if (maxUnitPrice != null) {
+    const within = rows.filter(r => r.ourPrice == null || r.ourPrice <= maxUnitPrice);
+    if (within.length) rows = within;
+    else limitations.push(`Nothing under $${maxUnitPrice.toFixed(2)} each: these are the closest.`);
+  }
+  const inStockOrUnknown = rows.filter(r => r.stockStatus !== 'outofstock');
+  if (inStockOrUnknown.length >= 2) rows = inStockOrUnknown;
+  else if (rows.length > inStockOrUnknown.length) limitations.push('Some options are out of stock at the vendor.');
+  if (!rows.length) {
+    return notFound('recommend_st1_products', input, [source(PIM_SOURCE)], [
+      ...limitations,
+      `Found ${productType} in the ST1 PIM, but their pricing did not come back. Try again.`,
+    ]);
+  }
+
+  const options = rows.slice(0, RECOMMEND_MAX).map(row => recommendOptionOf(row, quantity));
+  if (options.some(o => o.b2bPrice == null)) {
+    limitations.push('Options without a B2B price have no selling price to quote; Team Store / MSRP are reference only.');
+  }
+  return ok('recommend_st1_products', {
+    status: 'ok',
+    query: input,
+    result: {
+      productType,
+      quantity,
+      categories: usedScope?.paths || [],
+      categoriesVia: usedScope?.paths?.length ? picked.via : 'none',
+      filters: { brand: usedFilters.brand || null, color: usedFilters.color || null, size: usedFilters.size || null },
+      options,
+    },
+    sources: [source(PIM_SOURCE)],
+    limitations,
+  });
+}
+
 export const AI_TOOLS = [
   {
     name: 'search_st1_knowledge',
@@ -702,7 +895,7 @@ export const AI_TOOLS = [
   },
   {
     name: 'get_st1_pricing',
-    description: 'Fast cost / list / MAP / inventory lookup from the ST1 PIM catalog (same source Edgar quotes from), falling back to the dealer price lists and then Zoho Books when the PIM has no match. Returns dealer cost, our price, MAP, stock, and vendorRates. Use this for "what\'s our cost" or "what\'s the price" — do not call Edgar unless the user wants a formal quote. Pass the full product name or model (e.g. TF-5000), not a generic word like "ball".',
+    description: 'Fast cost / list / MAP / inventory lookup for a NAMED product or model (e.g. "Spalding TF-1000", a SKU) from the ST1 PIM catalog (same source Edgar quotes from), falling back to the dealer price lists and then Zoho Books when the PIM has no match. Returns dealer cost, our price, MAP, stock, and vendorRates. Use this for "what\'s our cost" or "what\'s the price" of a specific product — do not call Edgar unless the user wants a formal quote. For a kind of product ("basketballs", "black Nike t-shirts") use recommend_st1_products instead.',
     permission: 'pricing:read',
     readOnly: true,
     input_schema: {
@@ -713,6 +906,26 @@ export const AI_TOOLS = [
       },
     },
     handler: getSt1Pricing,
+  },
+  {
+    name: 'recommend_st1_products',
+    description: 'Recommend products of a TYPE from the ST1 PIM catalog: "I need 20 basketballs", "black Nike t-shirts", "softballs for 12", "batting helmets under $40". Picks the matching PIM categories, keeps only products that are that type (not accessories), and returns up to 5 options with B2B price each (or a range by size), the total for the quantity, our cost and margin, stock, tier (good/better/best) and status notes. Use this whenever the user names a kind of product rather than a specific model or SKU, or asks for a recommendation. Use get_st1_pricing for a named model or SKU.',
+    permission: 'pricing:read',
+    readOnly: true,
+    input_schema: {
+      type: 'object',
+      additionalProperties: false,
+      required: ['productType'],
+      properties: {
+        productType: { type: 'string', minLength: 2, maxLength: 80, description: 'The kind of product, singular, without quantity, brand or colour: "basketball", "t-shirt", "batting helmet".' },
+        quantity: { type: 'integer', minimum: 1, maximum: 100000, description: 'How many they need, if they said.' },
+        brand: { type: 'string', minLength: 2, maxLength: 100, description: 'Brand, if they named one ("Nike").' },
+        color: { type: 'string', minLength: 2, maxLength: 60, description: 'Colour, if they named one ("black").' },
+        size: { type: 'string', minLength: 1, maxLength: 30, description: 'Size, if they named one ("XL", "29.5").' },
+        maxUnitPrice: { type: 'number', minimum: 0, description: 'Budget per unit in USD, if they gave one.' },
+      },
+    },
+    handler: recommendSt1Products,
   },
   {
     name: 'get_st1_product',
@@ -823,6 +1036,10 @@ export const TOOL_USE_GUIDANCE = {
     {
       intent: 'Product cost, price, margin, MAP, SKU, or quote-rate lookup',
       tool: 'get_st1_pricing',
+    },
+    {
+      intent: 'Recommend products of a type ("20 basketballs", "black Nike t-shirts"), with prices and totals',
+      tool: 'recommend_st1_products',
     },
     {
       intent: 'Product details, availability, catalog link, category, image, or brand field',

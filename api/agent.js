@@ -19,7 +19,7 @@ import { remember, orgBrainBlock, logInteraction, feedbackBlock } from './_lib/m
 import { listKnowledgeDocuments } from './_lib/ai-tools/sources.js';
 import { ALL_READ_SCOPES } from './_lib/ai-tools/auth.js';
 import { AI_TOOLS, getTool, invokeTool } from './_lib/ai-tools/registry.js';
-import { mergeScoutActions, st1PriceActionFromPricing } from './_lib/st1PriceAction.js';
+import { mergeScoutActions, modelViewOfToolOutput, st1PriceActionFromPricing, st1PriceActionsFromRecommend } from './_lib/st1PriceAction.js';
 import { bindCaller, requireCaller } from './_lib/agentGate.js';
 import {
   formatLockedQuoteBlock,
@@ -119,6 +119,21 @@ function messageFromToolResults(agentResults) {
   const edgar = [...(agentResults || [])].reverse().find(r => r.name === 'call_edgar');
   const fromEdgar = messageFromEdgar(edgar);
   if (fromEdgar) return fromEdgar;
+  const recommend = [...(agentResults || [])].reverse().find(r => r.name === 'recommend_st1_products');
+  if (recommend?.output) {
+    const result = recommend.output.result;
+    const asked = recommend.input?.productType || 'that';
+    if (recommend.output.status === 'not_found' || !result?.options?.length) {
+      const why = (recommend.output.limitations || []).filter(Boolean).join(' ');
+      return why || `I couldn't find ${asked} in the ST1 PIM. Try another word for it or a product name.`;
+    }
+    const lines = result.options.slice(0, 3).map(o => {
+      const price = o.b2bPrice == null ? 'no B2B price'
+        : o.priceVaries ? `from $${Number(o.b2bPrice).toFixed(2)}` : `$${Number(o.b2bPrice).toFixed(2)}`;
+      return `${o.name}${o.pimCode ? ` (${o.pimCode})` : ''}: ${price}`;
+    });
+    return `Here are options from the ST1 PIM:\n${lines.join('\n')}\nWhich one, and which size?`;
+  }
   const pricing = [...(agentResults || [])].reverse().find(r => r.name === 'get_st1_pricing');
   if (pricing?.output) {
     const p = pricing.output.result;
@@ -598,7 +613,8 @@ For every message, first classify the intent, then act:
 AUTHORITATIVE ST1 KNOWLEDGE — DO NOT GUESS:
 - The ST1 PIM is for PRODUCTS only (catalog, sizes, B2B price, cost, stock). Team store orders and team stores are ST1 / Team Store HQ data — never answer them from PIM tools; if no tool here covers the question, say so instead of guessing. Quotes are built by Edgar and kept in Zoho (the PIM only supplies the product prices), so quote requests still go to call_edgar / propose_create_quote as described below.
 - Use search_st1_knowledge for broad questions about uploaded docs, policies, products, vendors, brands, customers, or internal ST1 knowledge.
-- For a named product cost, list, MAP, inventory, or margin check: call get_st1_pricing. Do not ask for a SKU first. Do not call Edgar unless they asked for a quote.
+- When they name a KIND of product rather than a specific model ("I need 20 basketballs", "black Nike t-shirts", "any good softballs?"), or ask for a product recommendation: call recommend_st1_products with the product type (singular, no quantity / brand / colour), plus quantity, brand, colour, size or budget if they said them.
+- For a named product or model cost, list, MAP, inventory, or margin check: call get_st1_pricing. Do not ask for a SKU first. Do not call Edgar unless they asked for a quote.
 - Use call_edgar only when they want a formal quote built (school/customer, quantity, "quote this", "build a quote", "price this out for").
 - Use get_st1_product for product details, availability, catalog fields, or product source questions.
 - Use get_st1_customer for customer/contact/school/lead lookups when the answer depends on internal data.
@@ -607,7 +623,7 @@ AUTHORITATIVE ST1 KNOWLEDGE — DO NOT GUESS:
 
 RESPOND DIRECTLY (no tools) when:
 - User asks a question answerable from the context above and no authoritative ST1 tool is needed
-- User asks for analysis, prioritization, or strategy recommendations
+- User asks for analysis, prioritization, or strategy recommendations (not product recommendations: those use recommend_st1_products)
 - User asks "what should I do next" or "what's my pipeline looking like"
 - Greeting or clarification
 
@@ -630,15 +646,22 @@ USE propose_create_campaign_sequence when:
 - User says "build a campaign", "send to a group", "email all [sport] coaches", "reach out to [segment]", or describes outbound to multiple people
 - Write COMPLETE email bodies for every touch in the sequence
 
-USE get_st1_pricing (fast — default for price questions) when:
-- User asks cost, list, MAP, "how much", "what's our price", or names a model/SKU without asking to quote a school
+USE get_st1_pricing (fast — default for price questions about a named product) when:
+- User asks cost, list, MAP, "how much", "what's our price" for a named model/SKU without asking to quote a school (a kind of product → recommend_st1_products)
 - The tool looks up the ST1 PIM catalog (products, sizes, B2B price, our landed cost from the preferred vendor, MAP/MSRP, stock, status notes). Other vendors' costs are listed for comparison.
-- Pass the product name without the quantity ("Spalding basketball", not "15 Spalding basketballs").
+- Pass the product name without the quantity ("Spalding TF-1000", not "15 Spalding TF-1000s").
 - The B2B price (customerPrice) is the selling price, per unit; PIM has no quantity price breaks. If the PIM has no B2B price, say so — Team Store / MSRP are reference only, never quote them as the price.
-- When they give a quantity or several products match ("15 Spalding basketballs, how much?"): answer with up to 5 options across the price range, one short line each — name (PIM code), B2B price each and the total for the quantity, our cost total and margin, sizes if they differ in price, and any notes (draft / in review, below cost, stock unknown). Then ask which one and which size. Use matches[] for the options. Plain lines, no markdown tables.
+- When they give a quantity or several products match a named model ("15 Spalding TF-1000s, how much?"): answer with up to 5 options across the price range, one short line each — name (PIM code), B2B price each and the total for the quantity, our cost total and margin, sizes if they differ in price, and any notes (draft / in review, below cost, stock unknown). Then ask which one and which size. Use matches[] for the options. Plain lines, no markdown tables.
 - For a single product with no quantity: 1-2 short sentences; the UI shows the vendor-cost card. Offer to quote if they name a school.
 - Pass on status notes: a draft or in-review product is not approved yet; "stock unknown" means the vendor sends no stock — never say in stock.
 - If not found, then ask for a SKU or a more specific name
+
+USE recommend_st1_products when:
+- The user names a product type, with or without brand / colour / size / quantity, or asks what you'd recommend: "I need 20 basketballs, any recommendation?", "black Nike t-shirts", "softballs for 12", "batting helmets under $40".
+- options[] holds up to 5 products and the UI shows a tile for each. In text, describe the best 3 (in the tool's order), one short line each: name (PIM code), tier (good / better / best) when set, B2B price each — or "from $x" / the range when it differs by size — and the total for the quantity when they gave one, stock, and any notes (draft / in review, no B2B price, below cost, stock unknown). Then ask which one and which sizes (and how many, if they didn't say). Plain lines, no markdown tables; the UI shows a tile per option.
+- Never list accessories as options for a product-type question, and never invent options the tool didn't return.
+- Pass on the tool's limitations: if it relaxed a colour or brand ("no Nike tee comes in black"), say so plainly.
+- Cost and margin are internal: fine for Matt, never in anything a customer sees.
 
 USE call_edgar (formal quotes only) when:
 - User says "quote", "build a quote", "update the quote", "price this out for [school]", or gives a customer + qty they want on a quote
@@ -702,6 +725,7 @@ USE propose_store_competitor_intel (auto-executes silently) when:
 14. remember_this — save a fact to org memory so it persists across conversations (auto-executes, no user confirm)
 15. search_st1_knowledge — search uploaded docs and safe ST1 business knowledge
 16. get_st1_pricing / get_st1_product / get_st1_vendor / get_st1_brand / get_st1_customer / get_st1_policy — authoritative read-only lookups with sources
+17. recommend_st1_products — up to 5 products of a type from the ST1 PIM (category-matched, accessories left out) with price, totals, stock and tier
 
 IMPORTANT BEHAVIORS:
 - Always personalize emails with real names, real school names, real products
@@ -748,6 +772,7 @@ After using tools, respond with a JSON object:
 
 Each tool proposal maps to an action in the actions array with the same fields from the tool input plus type: "create_deal"|"add_contact"|"draft_email"|"schedule_followup"|"flag_deal"|"add_to_nurture"|"log_note"|"create_quote"|"create_campaign_sequence"
 get_st1_pricing executes server-side and returns type:"st1_price" with cost / list / GM automatically.
+recommend_st1_products executes server-side and returns one type:"st1_price" tile per option automatically.
 call_edgar executes server-side and returns type:"edgar_quote" with the full verified quote automatically. Open-quote cost and sell price are held unless the user asked to reprice.
 call_brad executes server-side and returns type:"brad_outreach" with requiresApproval drafts for human review.
 call_ledger executes server-side and returns type:"ledger_invoice"|"ledger_reconcile"|"ledger_vendor_bill"|"ledger_payments" depending on the task.
@@ -935,7 +960,7 @@ async function _handler(req, res) {
           output = overlayLockedPricing(output, lockedQuote.items);
         }
         agentResults.push({ name: t.name, input: t.input, output });
-        return { type: "tool_result", tool_use_id: t.id, content: JSON.stringify(output) };
+        return { type: "tool_result", tool_use_id: t.id, content: JSON.stringify(modelViewOfToolOutput(t.name, output)) };
       }
       return { type: "tool_result", tool_use_id: t.id, content: JSON.stringify({ proposed: true, ...t.input }) };
     }));
@@ -988,6 +1013,7 @@ async function _handler(req, res) {
       return { type: "edgar_quote", quote, warnings: r.output?.metadata?.warnings || [], task: r.input.task, customer: r.input.customer };
     }
     if (r.name === "get_st1_pricing") return st1PriceActionFromPricing(r.output);
+    if (r.name === "recommend_st1_products") return st1PriceActionsFromRecommend(r.output);
     if (r.name === "call_brad") {
       const drafts = r.output?.metadata?.drafts || [];
       if (!drafts.length) return null;
@@ -1000,7 +1026,7 @@ async function _handler(req, res) {
       return { type: actionType, task: r.input.task, result: r.output, dryRun: r.input.dryRun ?? true };
     }
     return null;
-  }).filter(Boolean);
+  }).flat().filter(Boolean);
   const hasEdgarQuote = agentActions.some(a => a.type === "edgar_quote");
   const surfacedActions = hasEdgarQuote ? agentActions.filter(a => a.type !== "st1_price") : agentActions;
 

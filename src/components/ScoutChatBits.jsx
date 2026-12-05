@@ -1,5 +1,17 @@
 import React, { useId, useMemo, useState } from 'react';
 import { chatFollowUp, money, splitChatBlocks, splitInlineMarks } from '../lib/chatDisplay.js';
+import {
+  optionLabelOf,
+  quoteBlockReason,
+  safeHref,
+  variantsShownNote,
+  quoteItemFor,
+  statusTagOf,
+  stockLine,
+  tierTagOf,
+  tileFigures,
+  variantLine,
+} from '../lib/priceTile.js';
 import { orgNamesMatch } from '../lib/quoteCrmLink.js';
 
 function Inline({ text }) {
@@ -314,107 +326,197 @@ export function EdgarQuoteCard({ action, B, onCreate, creating, contacts }) {
   );
 }
 
-export function ScoutPriceCard({ action, B, onQuote, creating, contacts }) {
+const TONE_COLOR = { good: 'green', warn: 'yellow', bad: 'red', muted: 'muted' };
+const VARIANT_STOCK = { in_stock: 'In stock', out_of_stock: 'Out of stock', backorder: 'Backorder', discontinued: 'Discontinued' };
+
+function TileLink({ B, href, children }) {
+  const safe = safeHref(href);
+  if (!safe) return <span>{children}</span>;
+  return (
+    <a href={safe} target="_blank" rel="noopener noreferrer" style={{ color: B.teal, textDecoration: 'none', fontWeight: 600 }}>
+      {children} ↗
+    </a>
+  );
+}
+
+function Figure({ B, label, value, wide }) {
+  if (!value) return null;
+  return (
+    <div style={{ display: 'flex', justifyContent: 'space-between', gap: 6, minWidth: 0, gridColumn: wide ? '1 / -1' : undefined }}>
+      <span style={{ fontFamily: "'Lexend',sans-serif", fontSize: 10, color: B.muted }}>{label}</span>
+      <span style={{ fontFamily: "'Lexend',sans-serif", fontSize: 11, color: B.black, fontWeight: 600, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>{value}</span>
+    </div>
+  );
+}
+
+const tagStyle = (B, color, bg) => ({
+  fontFamily: "'Lexend Zetta',sans-serif", fontSize: 7.5, letterSpacing: 0.8, fontWeight: 700,
+  color, background: bg, borderRadius: 99, padding: '2px 6px', whiteSpace: 'nowrap',
+});
+
+/**
+ * Scout product tile (TODO_scout-product-recommend.md §4a): image on top, details below.
+ * Compact by default (~290px); "More" opens it in place with every price as a full range,
+ * each variant (pick one to quote it), PIM notes and every vendor's cost with its link.
+ * `wide` / an open quote form make it span the whole tile row; `footer` renders below.
+ */
+export function ScoutPriceCard({ action, B, onQuote, creating, contacts, wide, footer }) {
+  const [expanded, setExpanded] = useState(false);
   const [formOpen, setFormOpen] = useState(false);
+  const [picked, setPicked] = useState(null);
   const item = action.item || {};
-  const vendorRates = (action.vendorRates || []).filter(r => r.cost != null).slice(0, 6);
-  const competing = vendorRates.length >= 2 ? vendorRates : [];
-  const matches = competing.length
-    ? []
-    : (action.matches || []).filter(m => m.sku && m.sku !== item.sku).slice(0, 3);
-  const cost = item.cost != null ? Number(item.cost) : null;
-  const list = item.list != null ? Number(item.list) : null;
-  const gm = item.marginPct != null ? item.marginPct : (cost != null && list > 0 ? Math.round(((list - cost) / list) * 100) : null);
-  const map = item.map != null ? Number(item.map) : null;
-  const bestVendor = competing.find(r => r.best) || competing[0] || null;
+  const variants = Array.isArray(item.variants) ? item.variants : [];
+  const variant = picked ? variants.find(v => v.sku === picked) || null : null;
+  const fig = tileFigures(variant ? quoteItemFor(item, variant) : item);
+  const stock = stockLine(item);
+  const tier = tierTagOf(item);
+  const status = statusTagOf(item);
+  const block = quoteBlockReason(item, variant);
+  const vendors = Array.isArray(item.vendors) ? item.vendors : [];
+  const notes = Array.isArray(item.notes) ? item.notes : [];
+  const closeMatches = Array.isArray(item.closeMatches) ? item.closeMatches : [];
+  const shownNote = variantsShownNote(item);
+  const canPick = !item.exactVariant && variants.length > 1;
+  const mode = expanded ? 'full' : 'compact';
+  const vline = variant ? [optionLabelOf(variant.options), variant.sku].filter(Boolean).join(' · ') : variantLine(item);
+
+  const toggleQuote = () => {
+    if (block) {
+      setExpanded(true);
+      return;
+    }
+    setFormOpen(o => !o);
+  };
 
   return (
-    <div style={{ background: B.white, border: `1px solid ${B.border}`, borderRadius: 10, overflow: 'hidden' }}>
-      <div style={{ padding: '12px 14px 10px', background: B.surface, borderBottom: `1px solid ${B.border}`, display: 'flex', justifyContent: 'space-between', gap: 10, alignItems: 'flex-start' }}>
-        <div style={{ minWidth: 0 }}>
-          <div style={{ fontFamily: "'Lexend Zetta',sans-serif", fontSize: 8, letterSpacing: 1.4, color: B.muted, fontWeight: 700 }}>SCOUT · PRICE LOOKUP</div>
-          <div style={{ fontFamily: "'Russo One',sans-serif", fontSize: 16, color: B.black, marginTop: 5, lineHeight: 1.25 }}>{item.name || 'Dealer list item'}</div>
-          <div style={{ fontFamily: "'Lexend',sans-serif", fontSize: 11, color: B.muted, marginTop: 4 }}>
-            {item.sku ? <span>SKU {item.sku}</span> : null}
-            {item.sku && item.supplier ? <span> · </span> : null}
-            {item.supplier ? <span>{item.supplier}</span> : null}
-            {!item.sku && !item.supplier && item.source ? <span>{item.source}</span> : null}
-            {competing.length ? <span> · {competing.length} dealer lists</span> : null}
-          </div>
+    <div style={{ gridColumn: wide || formOpen ? '1 / -1' : undefined, display: 'flex', flexDirection: 'column', minWidth: 0 }}>
+      <div style={{ background: B.white, border: `1px solid ${B.border}`, borderRadius: footer ? '10px 10px 0 0' : 10, overflow: 'hidden', display: 'flex', flexDirection: wide || formOpen ? 'row' : 'column', flexWrap: 'wrap' }}>
+        <div style={{ height: expanded ? 140 : 100, flex: wide || formOpen ? '0 0 160px' : 'none', background: B.surface, display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
+          {item.imageUrl
+            ? <img src={item.imageUrl} alt="" loading="lazy" style={{ maxWidth: '100%', maxHeight: '100%', objectFit: 'contain' }} />
+            : <span style={{ fontFamily: "'Russo One',sans-serif", fontSize: 28, color: B.border }}>{String(item.name || '?').charAt(0)}</span>}
         </div>
-        {onQuote && list != null ? (
-          <QuoteCreateButton B={B} label="QUOTE THIS" creating={creating} open={formOpen} onToggle={() => setFormOpen(o => !o)} />
-        ) : onQuote ? (
-          <span style={{ fontFamily: "'Lexend',sans-serif", fontSize: 10, color: B.muted, maxWidth: 140, textAlign: 'right' }}>No B2B price — ask Scout to quote it with a price</span>
-        ) : null}
-      </div>
 
-      <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr 1fr', gap: 8, padding: 12 }}>
-        <Stat B={B} label="YOUR COST" value={money(cost) || '—'} hint={bestVendor ? `Best from ${bestVendor.supplier}` : null} />
-        <Stat
-          B={B}
-          label="LIST PRICE"
-          value={list == null ? '—' : item.priceVaries ? `from ${money(list)}` : money(list)}
-          hint={list == null ? 'No B2B price' : item.priceVaries && item.listMax != null ? `up to ${money(item.listMax)} by size` : null}
-        />
-        <Stat
-          B={B}
-          label="GROSS MARGIN"
-          value={gm != null ? `${gm}%` : '—'}
-          hint={gm != null && gm >= 20 ? 'Above GM floor' : gm != null ? 'Check GM floor' : null}
-          tone={gm == null ? null : gm >= 20 ? 'good' : 'warn'}
-        />
-      </div>
+        <div style={{ padding: '8px 10px 10px', display: 'flex', flexDirection: 'column', gap: 5, flex: 1, minWidth: 200 }}>
+          <div style={{ display: 'flex', flexWrap: 'wrap', gap: 4, alignItems: 'center' }}>
+            {tier ? <span style={tagStyle(B, B.teal, B.tealBg)}>{tier}</span> : null}
+            {status ? <span style={tagStyle(B, B.yellow, B.yellowBg)}>{status.toUpperCase()}</span> : null}
+            <span style={{ fontFamily: "'Lexend',sans-serif", fontSize: 10, color: B[TONE_COLOR[stock.tone]] || B.muted }}>● {stock.text}</span>
+          </div>
 
-      <div style={{ padding: '0 12px 12px', display: 'flex', flexWrap: 'wrap', gap: 6 }}>
-        {map > 0 ? (
-          <span style={{ fontFamily: "'Lexend',sans-serif", fontSize: 10, color: B.yellow, background: B.yellowBg, borderRadius: 99, padding: '3px 8px' }}>MAP {money(map)}</span>
-        ) : (
-          <span style={{ fontFamily: "'Lexend',sans-serif", fontSize: 10, color: B.muted, background: B.surface, borderRadius: 99, padding: '3px 8px' }}>No MAP on file</span>
-        )}
-        <span style={{ fontFamily: "'Lexend',sans-serif", fontSize: 10, color: B.muted, background: B.surface, borderRadius: 99, padding: '3px 8px' }}>
-          Info only — quote when you have a school
-        </span>
-      </div>
+          <div
+            title={item.name}
+            style={{
+              fontFamily: "'Russo One',sans-serif", fontSize: 13, color: B.black, lineHeight: 1.3,
+              ...(expanded ? {} : { display: '-webkit-box', WebkitLineClamp: 2, WebkitBoxOrient: 'vertical', overflow: 'hidden' }),
+            }}
+          >
+            {item.name || 'Product'}
+          </div>
 
-      {competing.length > 0 ? (
-        <div style={{ padding: '0 12px 12px' }}>
-          <div style={{ fontFamily: "'Lexend Zetta',sans-serif", fontSize: 8, letterSpacing: 1.2, color: B.muted, fontWeight: 700, marginBottom: 6 }}>VENDOR COSTS</div>
-          <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
-            {competing.map((row, i) => (
-              <div
-                key={`${row.supplier}-${row.sku}-${i}`}
-                style={{
-                  display: 'grid',
-                  gridTemplateColumns: '1fr auto auto',
-                  gap: 8,
-                  alignItems: 'center',
-                  padding: '6px 8px',
-                  background: row.best ? B.greenBg : B.surface,
-                  borderRadius: 6,
-                }}
-              >
-                <div style={{ minWidth: 0 }}>
-                  <div style={{ fontFamily: "'Lexend',sans-serif", fontSize: 11, color: B.black, fontWeight: 600, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{row.supplier}</div>
-                  {row.sku ? <div style={{ fontFamily: "'Lexend',sans-serif", fontSize: 10, color: B.muted }}>SKU {row.sku}</div> : null}
+          <div style={{ fontFamily: "'Lexend',sans-serif", fontSize: 10, color: B.muted, display: 'flex', flexWrap: 'wrap', gap: '0 6px' }}>
+            {item.pimCode ? <TileLink B={B} href={item.url}>{item.pimCode}</TileLink> : item.sku ? <span>{item.sku}</span> : null}
+            {item.supplier ? <TileLink B={B} href={item.vendorUrl}>{item.supplier}</TileLink> : null}
+          </div>
+          {vline ? <div style={{ fontFamily: "'Lexend',sans-serif", fontSize: 10, color: B.textMid }}>{vline}</div> : null}
+
+          <div style={{ borderTop: `1px solid ${B.border}`, margin: '2px 0' }} />
+
+          <div style={{ display: 'grid', gridTemplateColumns: expanded ? '1fr' : '1fr 1fr', gap: '3px 10px' }}>
+            <Figure B={B} label="B2B" value={fig.b2b?.[mode] || 'No price'} />
+            <Figure B={B} label="Cost" value={fig.cost?.[mode]} />
+            {fig.total ? <Figure B={B} label={`×${item.quantity}`} value={fig.total[mode]} /> : null}
+            <Figure B={B} label="GM" value={fig.gm?.[mode]} />
+            <Figure B={B} label="MAP" value={fig.map?.[mode]} />
+          </div>
+
+          {expanded ? (
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 8, marginTop: 4 }}>
+              {canPick ? (
+                <div>
+                  <div style={{ fontFamily: "'Lexend Zetta',sans-serif", fontSize: 7.5, letterSpacing: 1, color: B.muted, fontWeight: 700, marginBottom: 4 }}>
+                    VARIANTS{block && !variant ? ' — PICK ONE TO QUOTE' : ''}
+                  </div>
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: 2, maxHeight: 180, overflowY: 'auto' }}>
+                    {variants.map(v => (
+                      <button
+                        key={v.sku}
+                        type="button"
+                        aria-pressed={picked === v.sku}
+                        onClick={() => setPicked(p => (p === v.sku ? null : v.sku))}
+                        style={{
+                          display: 'grid', gridTemplateColumns: '1fr auto auto', gap: 6, alignItems: 'center', textAlign: 'left',
+                          border: 'none', borderRadius: 4, padding: '3px 6px', cursor: 'pointer',
+                          background: picked === v.sku ? B.tealBg : B.surface,
+                          fontFamily: "'Lexend',sans-serif", fontSize: 10, color: B.text,
+                        }}
+                      >
+                        <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{optionLabelOf(v.options) || v.sku}</span>
+                        <span style={{ fontWeight: 600 }}>{v.price != null ? money(v.price) : 'no price'}</span>
+                        <span
+                          title={VARIANT_STOCK[v.stock] || 'Stock unknown'}
+                          aria-label={VARIANT_STOCK[v.stock] || 'Stock unknown'}
+                          style={{ color: v.stock === 'in_stock' ? B.green : v.stock === 'out_of_stock' ? B.red : B.muted }}
+                        >
+                          ●
+                        </span>
+                      </button>
+                    ))}
+                  </div>
+                  {shownNote ? <div style={{ fontFamily: "'Lexend',sans-serif", fontSize: 10, color: B.muted, marginTop: 3 }}>{shownNote}</div> : null}
                 </div>
-                <div style={{ fontFamily: "'Russo One',sans-serif", fontSize: 13, color: B.black }}>{money(row.cost)}</div>
-                {row.best ? (
-                  <span style={{ fontFamily: "'Lexend Zetta',sans-serif", fontSize: 8, letterSpacing: 0.8, color: B.green, fontWeight: 700 }}>BEST</span>
-                ) : (
-                  <span />
-                )}
-              </div>
-            ))}
-          </div>
-        </div>
-      ) : null}
+              ) : null}
 
-      {matches.length > 0 ? (
-        <div style={{ padding: '0 12px 12px', fontFamily: "'Lexend',sans-serif", fontSize: 11, color: B.muted }}>
-          Close matches: {matches.map(m => m.sku || m.name).join(' · ')}
+              {closeMatches.length ? (
+                <div style={{ fontFamily: "'Lexend',sans-serif", fontSize: 10, color: B.muted }}>
+                  Close matches: {closeMatches.join(' · ')}
+                </div>
+              ) : null}
+
+              {notes.length ? (
+                <div style={{ display: 'flex', flexDirection: 'column', gap: 2 }}>
+                  {notes.map(n => (
+                    <div key={n} style={{ fontFamily: "'Lexend',sans-serif", fontSize: 10, color: B.textMid, lineHeight: 1.4 }}>• {n}</div>
+                  ))}
+                </div>
+              ) : null}
+
+              {vendors.length ? (
+                <div>
+                  <div style={{ fontFamily: "'Lexend Zetta',sans-serif", fontSize: 7.5, letterSpacing: 1, color: B.muted, fontWeight: 700, marginBottom: 4 }}>VENDOR COSTS</div>
+                  {vendors.map((v, i) => (
+                    <div key={`${v.name}-${i}`} style={{ display: 'flex', justifyContent: 'space-between', gap: 6, fontFamily: "'Lexend',sans-serif", fontSize: 10, color: B.text, padding: '2px 0' }}>
+                      <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                        <TileLink B={B} href={v.url}>{v.name}</TileLink>
+                        {v.preferred ? <span style={{ color: B.muted }}> · preferred</span> : null}
+                        {v.cheapest ? <span style={{ color: B.green }}> · cheapest</span> : null}
+                      </span>
+                      <span style={{ fontWeight: 600 }}>{money(v.cost)}</span>
+                    </div>
+                  ))}
+                </div>
+              ) : null}
+            </div>
+          ) : null}
+
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 6, marginTop: 4 }}>
+            {onQuote && item.list != null ? (
+              <QuoteCreateButton B={B} label="QUOTE" creating={creating} open={formOpen} onToggle={toggleQuote} />
+            ) : <span />}
+            <button
+              type="button"
+              aria-expanded={expanded}
+              onClick={() => setExpanded(e => !e)}
+              style={{ background: 'none', border: 'none', color: B.teal, cursor: 'pointer', fontFamily: "'Lexend',sans-serif", fontSize: 10, fontWeight: 600 }}
+            >
+              {expanded ? 'Less ▴' : 'More ▾'}
+            </button>
+          </div>
+          {block && expanded && !formOpen && item.list != null ? (
+            <div style={{ fontFamily: "'Lexend',sans-serif", fontSize: 10, color: B.yellow }}>{block}</div>
+          ) : null}
         </div>
-      ) : null}
+      </div>
 
       {formOpen && onQuote ? (
         <ZohoQuoteForm
@@ -422,11 +524,20 @@ export function ScoutPriceCard({ action, B, onQuote, creating, contacts }) {
           contacts={contacts}
           showQty
           submitting={creating}
-          defaults={{ qty: 1 }}
+          defaults={{ qty: item.quantity || 1 }}
           onCancel={() => setFormOpen(false)}
-          onSubmit={fields => onQuote(fields)}
+          onSubmit={fields => {
+            // Check again: a size can be unpicked while the form is open
+            if (quoteBlockReason(item, variant)) {
+              setFormOpen(false);
+              setExpanded(true);
+              return;
+            }
+            onQuote(fields, variant ? { ...action, item: quoteItemFor(item, variant) } : action);
+          }}
         />
       ) : null}
+      {footer}
     </div>
   );
 }
