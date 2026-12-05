@@ -62,7 +62,7 @@ async function readRpcMessage(res, name) {
  * pim_tool_error. Timeouts and network errors propagate as they are (callers fall back) and
  * open the circuit: for PIM_MCP_COOLDOWN_MS every call throws pim_unavailable at once.
  */
-export async function callPimTool(name, args = {}, { timeoutMs = PIM_MCP_TIMEOUT_MS } = {}) {
+export async function callPimTool(name, args = {}, { timeoutMs = PIM_MCP_TIMEOUT_MS, timeoutMarksDown = true } = {}) {
   if (!isPimMcpConfigured()) {
     throw pimError('pim_not_configured', 'ST1 PIM is not configured (PIM_MCP_URL / PIM_MCP_KEY).');
   }
@@ -90,7 +90,9 @@ export async function callPimTool(name, args = {}, { timeoutMs = PIM_MCP_TIMEOUT
   } catch (err) {
     // A timeout we shortened ourselves (a caller's time budget running out) says
     // nothing about the PIM's health; a network error or a full-length timeout does.
-    const budgetCut = err?.name === 'TimeoutError' && timeoutMs < PIM_MCP_TIMEOUT_MS;
+    // So does a slow call that was allowed to be slow (a search checked against the
+    // request): it says nothing about the PIM being down for every other tool.
+    const budgetCut = err?.name === 'TimeoutError' && (timeoutMs < PIM_MCP_TIMEOUT_MS || !timeoutMarksDown);
     if (!budgetCut) downUntil = Date.now() + PIM_MCP_COOLDOWN_MS;
     throw err;
   }
